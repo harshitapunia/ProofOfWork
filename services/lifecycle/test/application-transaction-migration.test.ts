@@ -39,7 +39,7 @@ test("v5 database migrates additively and preserves old schema and rows", (t) =>
     .all();
   const store = new LifecycleStore(path);
   t.after(() => store.close());
-  assert.equal(raw.prepare("PRAGMA user_version").get()!.user_version, 7);
+  assert.equal(raw.prepare("PRAGMA user_version").get()!.user_version, 8);
   assert.deepEqual(
     raw.prepare("SELECT * FROM counters").all(),
     [
@@ -85,7 +85,7 @@ test("v6 history survives v7 and a new attempt cannot supersede a reserved send"
  const before=raw.prepare("SELECT * FROM application_transactions").all();raw.close();
  const store=new LifecycleStore(path);t.after(()=>store.close());
  const inspect=new DatabaseSync(path,{readOnly:true});t.after(()=>inspect.close());
- assert.equal(inspect.prepare("PRAGMA user_version").get()!.user_version,7);
+ assert.equal(inspect.prepare("PRAGMA user_version").get()!.user_version,8);
  assert.deepEqual(inspect.prepare("SELECT * FROM application_transactions").all(),before);
  const record=(nextId:string,approvalId:string)=>({id:nextId,operationKey:key,wallet,approvalId,
   messageDigest:"ef".repeat(32),scopeDigest:"cd".repeat(32),context});

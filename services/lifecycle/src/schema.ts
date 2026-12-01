@@ -48,6 +48,11 @@ export const APPLICATION_RECOVERY_SCHEMA_V7=[
  "CREATE TRIGGER application_successor_no_delete BEFORE DELETE ON application_attempt_successors BEGIN SELECT RAISE(ABORT,'application_successor_retained'); END",
  "CREATE TRIGGER application_successor_immutable BEFORE UPDATE ON application_attempt_successors BEGIN SELECT RAISE(ABORT,'immutable_application_successor'); END",
 ];
+const MARKETPLACE_SCHEMA_V8 = [
+  "CREATE TABLE marketplace_listings(address TEXT PRIMARY KEY, sponsor TEXT NOT NULL, data TEXT NOT NULL CHECK(json_valid(data))) STRICT",
+  "CREATE TABLE marketplace_applications(listing TEXT NOT NULL REFERENCES marketplace_listings(address), student TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('Applied','Accepted','Closed')), PRIMARY KEY(listing,student)) STRICT",
+  "CREATE UNIQUE INDEX marketplace_single_acceptance ON marketplace_applications(listing) WHERE status='Accepted'",
+];
 const APP_ID = 0x504f574c;
 function validate(db: DatabaseSync, expected: readonly string[]): void {
   const actual = db.prepare("SELECT sql FROM sqlite_master WHERE name NOT GLOB 'sqlite_*' ORDER BY name").all().map(row => row.sql).sort();
@@ -57,14 +62,14 @@ function validate(db: DatabaseSync, expected: readonly string[]): void {
 export function migrateLifecycleSchema(db: DatabaseSync): void {
   const version = db.prepare("PRAGMA user_version").get()!.user_version;
   const application = db.prepare("PRAGMA application_id").get()!.application_id;
-  check(version === 0 || version === 1 || version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7, "schema_mismatch");
+  check(version === 0 || version === 1 || version === 2 || version === 3 || version === 4 || version === 5 || version === 6 || version === 7 || version === 8, "schema_mismatch");
   if (version === 0) {
     check(application === 0, "schema_mismatch"); validate(db, []);
     for (const sql of RESERVATION_SCHEMA_V1) db.exec(sql);
     db.exec("PRAGMA application_id=" + APP_ID);
   } else {
     check(application === APP_ID, "schema_mismatch");
-    validate(db, version === 1 ? RESERVATION_SCHEMA_V1 : version === 2 ? [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2] : version === 3 ? [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3] : [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3, ...INTENT_SCHEMA_V4, ...(version >= 5 ? EXECUTION_SCHEMA_V5 : []), ...(version >= 6 ? APPLICATION_TRANSACTION_SCHEMA_V6 : []), ...(version >= 7 ? APPLICATION_RECOVERY_SCHEMA_V7 : [])]);
+    validate(db, version === 1 ? RESERVATION_SCHEMA_V1 : version === 2 ? [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2] : version === 3 ? [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3] : [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3, ...INTENT_SCHEMA_V4, ...(version >= 5 ? EXECUTION_SCHEMA_V5 : []), ...(version >= 6 ? APPLICATION_TRANSACTION_SCHEMA_V6 : []), ...(version >= 7 ? APPLICATION_RECOVERY_SCHEMA_V7 : []), ...(version >= 8 ? MARKETPLACE_SCHEMA_V8 : [])]);
   }
   if (version === 0 || version === 1) {
     for (const sql of JOB_SCHEMA_V2) db.exec(sql);
@@ -81,5 +86,6 @@ export function migrateLifecycleSchema(db: DatabaseSync): void {
   if (version < 5) { for (const sql of EXECUTION_SCHEMA_V5) db.exec(sql); db.exec("PRAGMA user_version=5"); }
   if(version<6){for(const sql of APPLICATION_TRANSACTION_SCHEMA_V6)db.exec(sql);db.exec("PRAGMA user_version=6");}
   if(version<7){for(const sql of APPLICATION_RECOVERY_SCHEMA_V7)db.exec(sql);db.exec("PRAGMA user_version=7");}
-  validate(db, [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3, ...INTENT_SCHEMA_V4, ...EXECUTION_SCHEMA_V5, ...APPLICATION_TRANSACTION_SCHEMA_V6, ...APPLICATION_RECOVERY_SCHEMA_V7]);
+  if (version < 8) { for (const sql of MARKETPLACE_SCHEMA_V8) db.exec(sql); db.exec("PRAGMA user_version=8"); }
+  validate(db, [...RESERVATION_SCHEMA_V1, ...JOB_SCHEMA_V2, ...HANDOFF_SCHEMA_V3, ...INTENT_SCHEMA_V4, ...EXECUTION_SCHEMA_V5, ...APPLICATION_TRANSACTION_SCHEMA_V6, ...APPLICATION_RECOVERY_SCHEMA_V7, ...MARKETPLACE_SCHEMA_V8]);
 }

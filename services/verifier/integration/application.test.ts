@@ -271,3 +271,48 @@ test("actual HTTPS dispatch retains wallet, Origin and independent admission gat
  assert.equal((await f.send(path,envelope,{headers:{origin:"https://untrusted.invalid"}})).status,400);
  assert.equal(f.legacyCalls(),0);assert.deepEqual(f.base.snapshot(),before);
 });
+
+test("marketplace keeps applications private and acceptance sponsor-authorized over actual HTTPS", async t => {
+  const f = await fixture(t);
+  const market = (action: string, fields = {}) => f.send("/api/v1/marketplace/" + action, { ...envelope, ...fields });
+  const now = Math.floor(Date.now() / 1000);
+  const terms = { title: "Coding rehearsal", note: "Implement the approved fixture", verifier: f.other.wallet,
+    internshipId: "12", milestoneId: "34", rewardAmountRaw: "1000000", assignBy: String(now+3600), submitBy: String(now+7200),
+    owner: "proofwork-demo", repository: "assignment", manifest: JSON.stringify(workflowManifest()) };
+  assert.equal((await market("list")).status, 401);
+  await f.login();
+  assert.equal((await market("publish", { terms: { ...terms, sponsor: f.student.wallet }, organization: "Demo", skills: "JS", requirements: "sum" })).status, 400);
+  const published = await market("publish", { terms, organization: "Demo", skills: "JS", requirements: "sum" });
+  assert.equal(published.status, 200);
+  const listing = published.body.data.listings[0].address;
+  assert.equal(published.body.data.listings[0].sponsor, f.sponsor.wallet);
+  const preparation = await f.send("/api/v1/workflow/prepare", { ...envelope, action: "organization",
+    terms: { ...terms, sponsor: f.sponsor.wallet, student: "" } });
+  assert.equal(preparation.status, 200);
+  assert.equal(preparation.body.data.milestone, listing);
+  assert.deepEqual(preparation.body.data.steps.map((step: any) => step.action), ["create_internship", "create_milestone", "fund_milestone"]);
+  assert.equal((await market("apply", { listing })).status, 409);
+
+  await f.login(f.student);
+  assert.equal((await f.send("/api/v1/auth/session")).body.data.wallet, f.student.wallet);
+  assert.equal((await market("apply", { listing })).body.data.listings[0].applications[0].status, "Applied");
+  assert.equal((await market("apply", { listing })).status, 409);
+  assert.equal((await market("accept", { listing, student: f.student.wallet })).status, 409);
+  const impersonation = await f.send("/api/v1/workflow/prepare", { ...envelope, action: "organization",
+    terms: { ...terms, sponsor: f.sponsor.wallet, student: f.student.wallet } });
+  assert.equal(impersonation.status, 403);
+
+  const second = pair();
+  await f.login(second);
+  assert.deepEqual((await market("list")).body.data.listings[0].applications, []);
+  assert.equal((await market("apply", { listing })).status, 200);
+  await f.login();
+  const accepted = await market("accept", { listing, student: f.student.wallet });
+  assert.equal(accepted.status, 200);
+  assert.deepEqual(accepted.body.data.listings[0].applications.map((a: any) => a.status), ["Accepted", "Closed"]);
+  assert.equal((await market("accept", { listing, student: second.wallet })).status, 409);
+  await f.login(f.student);
+  assert.equal((await market("list")).body.data.listings[0].acceptedStudent, f.student.wallet);
+  assert.equal((await f.send("/api/v1/auth/logout", envelope)).status, 200);
+  assert.equal((await f.send("/api/v1/auth/session")).status, 401);
+});

@@ -106,6 +106,20 @@ export function approvalFile(path: string): () => Promise<RehearsalApproval> {
     }
   };
 }
+export type PairedBroadcastApproval = (scope: ApprovedScope, messageSha256: string, signature: string) => Promise<void>;
+
+/** A separate server-local approval binds the already signed wire's public identifiers. */
+export function pairedBroadcastApproval(path: string): PairedBroadcastApproval {
+  const load = approvalFile(path);
+  return async (scope,messageSha256,signature) => {
+    const approval=await load();
+    const binding=scopeDigest({scopeDigest:scope.scopeDigest,messageSha256,signature});
+    check(approval.actions.length===1&&approval.actions.some(action=>
+      action.operationKey===scope.operationKey&&action.scopeDigest===binding&&action.wallet===scope.wallet
+      &&action.additionalSigner===scope.additionalSigner&&action.maxFeeLamports===scope.fee
+      &&action.maxRentLamports===scope.rent&&Date.now()<Date.parse(action.expiresAt)), "broadcast_approval_required");
+  };
+}
 export function parseApproval(v: unknown): RehearsalApproval {
   const a = v as RehearsalApproval;
   exact(a, [
@@ -208,7 +222,7 @@ export class ControlledActions {
         a.wallet === scope.wallet &&
         a.additionalSigner === scope.additionalSigner
     );
-    check(this.now() < Date.parse(a.expiresAt));
+    check(this.now() < Date.parse(a.expiresAt), "signing_approval_expired");
     bounded(scope.fee);
     bounded(scope.rent);
     check(scope.fee <= a.maxFeeLamports && scope.rent <= a.maxRentLamports);
@@ -237,8 +251,11 @@ export class ControlledActions {
       &&lease.lastValidBlockHeight>=0,"recovery_evidence_unavailable");
     await expire(lease);
   }
+  async requireEligible(scope: ApprovedScope) {
+    this.prior(scope,await this.approval(scope));
+  }
   async eligible(scope: ApprovedScope) {
-    try { this.prior(scope,await this.approval(scope));return true; }
+    try { await this.requireEligible(scope);return true; }
     catch { return false; }
   }
   /** Reserve before handing control to Phantom. Reopening appends a successor. */

@@ -1,7 +1,7 @@
 /** Session-authorized, transient chain observations. Never writes lifecycle storage or dispatches verification. */
 import { PublicKey } from "@solana/web3.js";
 import { decodeInternship, decodeMilestone, decodeSubmission, decodeCompletionRecord } from "@proofwork/lifecycle";
-import { deriveInternship, deriveMilestone, deriveSubmission, deriveCompletion, deriveVault, deriveVaultAuthority,
+import { deriveInternship, deriveMilestone, deriveSubmission, deriveCompletion, deriveVault, deriveVaultAuthority, deriveStudentAta,
  DEMO_MINT, TOKEN_PROGRAM_ID, SETTLEMENT_DEVNET_GENESIS } from "@proofwork/finance-client";
 import { ReadOnlyWalletRpc } from "./devnet-wallet-review.js";
 import { WalletAuthError } from "./wallet-sessions.js";
@@ -19,10 +19,11 @@ function empty(v:any):boolean{return v===null || (v?.owner===PublicKey.default.t
 function id(v:unknown):bigint{check(typeof v==="string"&&/^(0|[1-9][0-9]{0,19})$/.test(v));const n=BigInt(v);check(n<=0xffffffffffffffffn);return n;}
 export interface WorkflowState {
  kind:"workflow_state"; internship:string; milestone:string; internshipExists:boolean; milestoneExists:boolean;
- slot:number; commitment:"confirmed"; provenance:"offline_fixture"|"unverified_devnet_rpc"; persisted:false;
+ slot:number; commitment:"finalized"; provenance:"offline_fixture"|"unverified_devnet_rpc"; persisted:false;
  status:string|null; student:string|null; verifier:string|null; requirementsHash:string|null;
  rewardAmountRaw:string|null; assignBy:string|null; submitBy:string|null; evidenceHash:string|null;
  verifiedAt:string|null; completion:string|null; settledAt:string|null; vaultAmountRaw:string|null; vaultClosed:boolean|null;
+ studentDemoAtaBalanceRaw:string|null;
  verification:"not_observed"|"attestation_observed"; rewardPayment:"not_established";
 }
 export interface VerificationHandoff {kind:"verification_handoff";request:Request;dispatch:"unavailable"|"contributor_admission_required";authorization:"not_granted";persisted:false;rewardPayment:"not_established"}
@@ -36,12 +37,12 @@ export class WorkflowStateReader {
   const submission=deriveSubmission(milestone)[0].toBase58(),completion=deriveCompletion(milestone)[0].toBase58(),vault=deriveVault(milestone)[0].toBase58();
   const signal=AbortSignal.timeout(10000);
   check(await this.rpc.call("getGenesisHash",[],signal)===SETTLEMENT_DEVNET_GENESIS,"wrong_cluster",503);
-  const batch=await this.rpc.accounts([internship,milestone,submission,completion,vault],0,signal);
-  const [i,m,s,c,v]=batch.values;
+  const batch=await this.rpc.accounts([internship,milestone,submission,completion,vault,deriveStudentAta(wallet).toBase58()],0,signal,"finalized");
+  const [i,m,s,c,v,ata]=batch.values;
   const out:WorkflowState={kind:"workflow_state",internship,milestone,internshipExists:!empty(i),milestoneExists:!empty(m),
-   slot:batch.slot,commitment:"confirmed",provenance:this.provenance,persisted:false,status:null,student:null,verifier:null,requirementsHash:null,
+   slot:batch.slot,commitment:"finalized",provenance:this.provenance,persisted:false,status:null,student:null,verifier:null,requirementsHash:null,
    rewardAmountRaw:null,assignBy:null,submitBy:null,evidenceHash:null,verifiedAt:null,completion:null,settledAt:null,vaultAmountRaw:null,vaultClosed:null,
-   verification:"not_observed",rewardPayment:"not_established"};
+   studentDemoAtaBalanceRaw:null,verification:"not_observed",rewardPayment:"not_established"};
   try{
    if(empty(m)){check(wallet===q.sponsor,"resource_not_found",404);check(empty(s)&&empty(c)&&empty(v),"chain_state_invalid",503);
     if(!empty(i))decodeInternship(internship,i);return out;}
@@ -60,6 +61,16 @@ export class WorkflowStateReader {
      &&new PublicKey(b.subarray(0,32)).toBase58()===DEMO_MINT&&new PublicKey(b.subarray(32,64)).equals(deriveVaultAuthority(milestone)[0])
      &&b.readUInt32LE(72)===0&&b.readUInt32LE(109)===0&&b.readUInt32LE(129)===0&&b.readBigUInt64LE(64)>=state.rewardAmount,"chain_state_invalid",503);
     out.vaultAmountRaw=b.readBigUInt64LE(64).toString();out.vaultClosed=false;
+   }
+   if (state.student === wallet) {
+    if (empty(ata)) out.studentDemoAtaBalanceRaw="0";
+    else if (ata?.owner===TOKEN_PROGRAM_ID && ata.executable===false && Array.isArray(ata.data) && ata.data[1]==="base64") {
+     const bytes=Buffer.from(ata.data[0],"base64");
+     if (bytes.length===165 && bytes.toString("base64")===ata.data[0] && bytes[108]===1
+       && new PublicKey(bytes.subarray(0,32)).toBase58()===DEMO_MINT
+       && new PublicKey(bytes.subarray(32,64)).toBase58()===wallet && bytes.readUInt32LE(109)===0)
+       out.studentDemoAtaBalanceRaw=bytes.readBigUInt64LE(64).toString();
+    }
    }
    return {...out,status:state.status,student:state.student===PublicKey.default.toBase58()?null:state.student,verifier:state.verifier,
     requirementsHash:state.requirementsHash,rewardAmountRaw:state.rewardAmount.toString(),assignBy:state.assignBy.toString(),submitBy:state.submitBy.toString(),

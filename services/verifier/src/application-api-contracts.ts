@@ -1,13 +1,15 @@
+import type { PhantomCompatibility } from "./phantom-compatibility.js";
+import type { marketplaceAction } from "./marketplace.js";
 import type {AttestationReview} from "./controlled-attestation.js";
 import type { WorkflowVerificationJob } from "./workflow-verification.js";
 import type { WorkflowState, VerificationHandoff } from "./workflow-state.js";
-import type { WalletReview, WalletConfirmation } from "./devnet-wallet-review.js";
+import type { WalletExecutionReviewer, WalletReview, WalletConfirmation } from "./devnet-wallet-review.js";
 import type { WorkflowPreparation } from "./workflow-preparation.js";
 import { randomUUID } from "node:crypto";
 import type { VerificationJob, ExecutionAttempt, Milestone, TransactionIntent } from "@proofwork/lifecycle";
 export const APPLICATION_API_VERSION = "proofwork-application-api-v1" as const;
 export type ApplicationResource = "job" | "milestone" | "execution";
-export type ApiProvenance = "none" | "process_health" | "lifecycle_v5_offline" | "offline_fixture" | "unverified_devnet_rpc" | "server_challenge" | "wallet_signature_session" | "unsigned_finance_client";
+export type ApiProvenance = "none" | "process_health" | "lifecycle_v5_offline" | "offline_fixture" | "unverified_devnet_rpc" | "server_challenge" | "wallet_signature_session" | "unsigned_finance_client" | "local_marketplace";
 export const READ_ONLY_PERMISSIONS = Object.freeze({ operationalAuthorization: false as const,
   signingAuthorization: "not_granted" as const, submissionAuthorized: false as const, retryAuthorized: false as const,
   reservationReleaseAuthorized: false as const, rpcAuthenticated: false as const, onChainStateVerified: false as const,
@@ -55,7 +57,7 @@ export interface WalletSessionView {
   readonly cluster: "devnet"; readonly authenticatedAt: string; readonly expiresAt: string;
 }
 export interface WalletLogoutView { readonly kind: "wallet_logout"; readonly revoked: true }
-export type ApplicationView = {kind:"wallet_execution_recovery";operationKey:string;attemptId:string;signature:string|null;recordedState:string;confirmation:WalletConfirmation|null;retryAuthorized:false;liveExecution:false} | AttestationReview | {kind:"attestation_signature";signatureCount:number} | {kind:"attestation_confirmation";state:"confirmed"|"failed"|"unknown";signature:string;retryAuthorized:false} | {kind:"wallet_execution_authorization";liveExecution:true} | {kind:"wallet_execution_submission";state:"submitted"|"unknown";signature:string;retryAuthorized:false} | WorkflowVerificationJob | WorkflowState | VerificationHandoff | {kind:"wallet_execution_signature";signature:string;liveExecution:false} | WalletReview | WalletConfirmation | {kind:"wallet_execution_revalidation";liveExecution:false;state:"ready_for_review"} | WorkflowPreparation | WalletChallengeView | WalletSessionView | WalletLogoutView | VerificationJobView | ExecutionStatusView | MilestoneStateView | HealthView;
+export type ApplicationView = Awaited<ReturnType<WalletExecutionReviewer["pair"]>> | Awaited<ReturnType<PhantomCompatibility["action"]>> | ReturnType<typeof marketplaceAction> | Omit<WalletSessionView, "sessionId"> | {kind:"wallet_execution_recovery";operationKey:string;attemptId:string;signature:string|null;recordedState:string;confirmation:WalletConfirmation|null;retryAuthorized:false;liveExecution:false} | AttestationReview | {kind:"attestation_signature";signatureCount:number} | {kind:"attestation_confirmation";state:"confirmed"|"failed"|"unknown";signature:string;retryAuthorized:false;finalizedSlot?:number} | {kind:"wallet_execution_authorization";liveExecution:true} | {kind:"wallet_execution_submission";state:"submitted"|"unknown";signature:string;retryAuthorized:false} | WorkflowVerificationJob | WorkflowState | VerificationHandoff | {kind:"wallet_execution_signature";signature:string;liveExecution:false} | WalletReview | WalletConfirmation | {kind:"wallet_execution_revalidation";liveExecution:false;state:"ready_for_review"} | WorkflowPreparation | WalletChallengeView | WalletSessionView | WalletLogoutView | VerificationJobView | ExecutionStatusView | MilestoneStateView | HealthView;
 export interface ApiReply<T extends ApplicationView = ApplicationView> {
   readonly statusCode: number;
   readonly body: Readonly<{ apiVersion: typeof APPLICATION_API_VERSION; requestId: string; cluster: "devnet";

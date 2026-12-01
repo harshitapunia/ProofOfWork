@@ -1,3 +1,4 @@
+import { createMarketplace } from "./marketplace.js";
 import {createApplicationTransactions} from "./application-transactions.js";
 import { createExecutionAttempts, type ExecutionAttempts, type ExecutionRecoveryControl } from "./execution-attempts.js";
 import { DatabaseSync } from "node:sqlite";
@@ -35,6 +36,8 @@ function signature(value: unknown): void {
 }
 /** Local coordination only. No release/delete/retry/confirmation or signing API. */
 export class LifecycleStore {
+  #marketplace!: ReturnType<typeof createMarketplace>;
+  get marketplace() { return this.#marketplace; }
   #applicationTransactions!:ReturnType<typeof createApplicationTransactions>;
   get applicationTransactions(){return this.#applicationTransactions;}
   #executionAttempts!: ExecutionAttempts; #executionRecovery!: ExecutionRecoveryControl;
@@ -67,6 +70,7 @@ export class LifecycleStore {
       check(db.prepare("PRAGMA journal_mode=DELETE").get()!.journal_mode === "delete", "storage_failure");
       db.exec("PRAGMA foreign_keys=ON; PRAGMA synchronous=EXTRA; PRAGMA trusted_schema=OFF");
       this.#transaction(() => migrateLifecycleSchema(db!));
+      this.#marketplace = createMarketplace(db, action => this.#transaction(action));
       this.#applicationTransactions=createApplicationTransactions((fn,write=true)=>this.#transaction(()=>fn(this.#db),write));
       const execution = createExecutionAttempts((fn, write = true) => this.#transaction(() => fn(this.#db), write));
       this.#executionAttempts = execution.attempts; this.#executionRecovery = execution.recovery;

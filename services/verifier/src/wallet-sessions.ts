@@ -80,7 +80,7 @@ export class WalletSessions {
     const issuedAt = new Date(t).toISOString(), expiresAt = new Date(t + CHALLENGE_LIFETIME_MS).toISOString();
     // Strict SIWS v1 raw-message subset. No parser or client-authored message reconstruction.
     const signInInput = Object.freeze({ domain: this.domain, address,
-      statement: "Sign in to ProofOfWork for read-only application access. No transaction or payment is authorized.",
+      statement: "Sign in to ProofOfWork for application access. No transaction or payment is authorized.",
       uri: this.origin, version: "1", chainId: "solana:devnet", nonce: challengeId, issuedAt, expirationTime: expiresAt,
       requestId: challengeId });
     const message = `${signInInput.domain} wants you to sign in with your Solana account:\n${address}\n\n${signInInput.statement}\n\nURI: ${this.origin}\nVersion: 1\nChain ID: solana:devnet\nNonce: ${challengeId}\nIssued At: ${issuedAt}\nExpiration Time: ${expiresAt}\nRequest ID: ${challengeId}`;

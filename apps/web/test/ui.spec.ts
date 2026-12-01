@@ -1,3 +1,4 @@
+import { finalizedRehearsal } from "../src/finalized-rehearsal";
 import { test, expect, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { resolve, extname, sep } from "node:path";
@@ -8,7 +9,7 @@ const ID = "11111111-1111-4111-8111-111111111111";
 const VERSION = "proofwork-application-api-v1";
 const reply = (data: object | null, provenance = "server_challenge", error: string | null = null) => ({ apiVersion: VERSION, cluster: "devnet", requestId: ID, data, provenance, error: error ? { code: error } : null });
 type Settings = { workflowError?: number; reject?: boolean; expires?: number; altered?: boolean; badSignature?: boolean; challengeExpired?: boolean; error?: number; delay?: number; jobError?: number; logoutError?: number; invalidVerify?: boolean };
-async function browserFixture(page: Page, settings: Settings & { hold?: string[]; reconciliation?: boolean } = {}) {
+async function browserFixture(page: Page, settings: Settings & { hold?: string[]; reconciliation?: boolean; wallet?: string; market?: (path: string, wallet: string, body: any) => any } = {}) {
   const calls: { path: string; method: string; body: any; cookie?: string }[] = [];
   const gates = new Map((settings.hold ?? []).map(path => {
     let release!: () => void, seen!: () => void;
@@ -16,6 +17,7 @@ async function browserFixture(page: Page, settings: Settings & { hold?: string[]
     return [path, { pending, arrived, release, seen }] as const;
   }));
   let challenge: any;
+  const wallet = settings.wallet ?? WALLET;
   await page.addInitScript(({ wallet, reject, badSignature }) => {
     const events: Record<string, (() => void)[]> = {}, state = window as any;
     state.mockWallet = wallet; state.signedMessages = [];
@@ -28,7 +30,7 @@ async function browserFixture(page: Page, settings: Settings & { hold?: string[]
       removeListener: (event: string, fn: () => void) => { events[event] = (events[event] ?? []).filter(f => f !== fn); },
     } };
     state.changeWallet = () => { state.mockWallet = wallet + "-changed"; state.phantom.solana.publicKey = key; (events.accountChanged ?? []).forEach(f => f()); };
-  }, { wallet: WALLET, reject: settings.reject, badSignature: settings.badSignature });
+  }, { wallet, reject: settings.reject, badSignature: settings.badSignature });
   await page.route(ORIGIN + "/**", async route => {
     const req = route.request(), path = new URL(req.url()).pathname;
     if (path.startsWith("/api/")) {
@@ -44,9 +46,20 @@ async function browserFixture(page: Page, settings: Settings & { hold?: string[]
         const body=req.postDataJSON();
         return route.fulfill({json:reply({kind:"workflow_preparation",action:body.action,stage:"unsigned_instruction_plan",terms:body.terms,
           internship:"synthetic-internship-pda",milestone:"synthetic-milestone-pda",requirementsHash:"ab".repeat(32),evidenceHash:body.evidence?"cd".repeat(32):null,
-          steps:(body.action==="organization"?["create_internship","create_milestone","fund_milestone","assign_student"]:["submit_milestone"]).map(action=>({action,feePayer:WALLET,instructions:[]})),
+          steps:(body.action==="organization"?["create_internship","create_milestone","fund_milestone","assign_student"]:["submit_milestone"]).map(action=>({action,feePayer:wallet,instructions:[]})),
           accountState:"not_observed",idsReserved:false,signed:false,broadcast:false,verification:"not_run",proposalAuthority:"not_proven",rewardPayment:"not_established"},"unsigned_finance_client")});
       }
+      if (path === "/api/v1/auth/session") {
+        const cookie = (await req.allHeaders()).cookie ?? "";
+        if (!cookie.includes("__Host-proofwork_session=test-session") || !challenge)
+          return route.fulfill({ status: 401, json: reply(null, "none", "authentication_required") });
+        return route.fulfill({ json: reply({ kind: "wallet_session", wallet: challenge.wallet, origin: ORIGIN,
+          domain: "application.example.test", cluster: "devnet", authenticationMethod: "siws-raw-ed25519",
+          expiresAt: new Date(Date.now()+300_000).toISOString() }, "wallet_signature_session") });
+      }
+      if (path.startsWith("/api/v1/marketplace/")) return route.fulfill({json:reply({
+        kind:"marketplace",listings:settings.market?.(path.split("/").at(-1)!,wallet,req.postDataJSON()) ?? [],
+      },"local_marketplace")});
       const auth = ["/api/v1/auth/challenge", "/api/v1/auth/verify", "/api/v1/auth/logout"].includes(path);
       const job = `/api/v1/jobs/${ID}`;
       if (!(path === "/api/v1/health" || auth || [job, job + "/milestone", job + "/execution"].includes(path))) return route.fulfill({ status: 404, json: reply(null, "none", "not_found") });
@@ -58,7 +71,7 @@ async function browserFixture(page: Page, settings: Settings & { hold?: string[]
         const wallet = req.postDataJSON().wallet;
         const issuedAt = new Date(Date.now() - (settings.challengeExpired ? 130_000 : 0)).toISOString();
         const expiresAt = new Date(Date.parse(issuedAt) + 120_000).toISOString(), nonce = "a".repeat(64);
-        const text = `application.example.test wants you to sign in with your Solana account:\n${wallet}\n\nSign in to ProofOfWork for read-only application access. No transaction or payment is authorized.\n\nURI: ${ORIGIN}\nVersion: 1\nChain ID: solana:devnet\nNonce: ${nonce}\nIssued At: ${issuedAt}\nExpiration Time: ${expiresAt}\nRequest ID: ${nonce}`;
+        const text = `application.example.test wants you to sign in with your Solana account:\n${wallet}\n\nSign in to ProofOfWork for application access. No transaction or payment is authorized.\n\nURI: ${ORIGIN}\nVersion: 1\nChain ID: solana:devnet\nNonce: ${nonce}\nIssued At: ${issuedAt}\nExpiration Time: ${expiresAt}\nRequest ID: ${nonce}`;
         challenge = { kind: "wallet_challenge", wallet, challengeId: nonce, issuedAt, expiresAt, message: settings.altered ? text.replace("solana:devnet", "other-chain") : text, signedMessageFormat: "siws-raw-ed25519" };
         return route.fulfill({ json: reply(challenge), headers: { "set-cookie": "__Host-proofwork_challenge=test-context; Path=/; Secure; HttpOnly; SameSite=Strict" } });
       }
@@ -80,7 +93,7 @@ async function browserFixture(page: Page, settings: Settings & { hold?: string[]
   return { calls, challenge: () => challenge, seen: (path: string) => gates.get(path)!.arrived, release: (path: string) => gates.get(path)!.release() };
 }
 async function signIn(page: Page) {
-  await page.getByRole("button", { name: "Connect wallet", exact: true }).click();
+  await page.getByRole("button", { name: "Sign in", exact: true }).click();
   await page.getByRole("button", { name: "Connect Phantom & sign in" }).click();
 }
 test("landing navigation and both role workspaces render without console errors", async ({ page }) => {
@@ -92,8 +105,19 @@ test("landing navigation and both role workspaces render without console errors"
   await expect(page.getByRole("heading", { name: "A clearer view of the work." })).toBeVisible();
   await page.getByRole("link", { name: /Openfield Studio.*Build an open-source/ }).click();
   await expect(page.getByRole("heading", { name: "Milestone breakdown" })).toBeVisible();
+  await expect(page.getByText("Simulated payout: student received 1 DEMO")).toBeVisible();
   await expect(page.getByRole("button", { name: "Settlement unavailable" })).toBeDisabled();
   expect(errors).toEqual([]);
+});
+test("landing shows finalized Devnet receipts separately from simulated examples", async ({ page }) => {
+  await page.goto("/");
+  const record = page.getByRole("region", { name: "Internship #2 · Milestone #1" });
+  await expect(record.getByText("Settled · 1 DEMO paid to the student.")).toBeVisible();
+  await expect(record.getByText(/18\/18 pinned Docker cases passed/)).toBeVisible();
+  await expect(record.getByRole("link", { name: "GitHub PR #55" })).toHaveAttribute("href", "https://github.com/harshitapunia/ProofOfWork/pull/55");
+  await expect(record.getByRole("link", { name: "Settle and pay 1 DEMO on Solana Explorer" })).toHaveAttribute("href", "https://explorer.solana.com/tx/" + finalizedRehearsal.receipts.at(-1)!.signature + "?cluster=devnet");
+  await expect(record.getByText("Finalized slot 527550207")).toBeVisible();
+  await expect(page.getByText("1 DEMO · simulated", { exact: true })).toBeVisible();
 });
 test("demo navigation is responsive and makes no API requests", async ({ page }) => {
   const requests: string[] = []; page.on("request", r => { if (r.url().includes("/api/")) requests.push(r.url()); });
@@ -318,14 +342,16 @@ test("fresh Devnet review exposes missing deployment and cannot invoke wallet or
 // UI-only transport fixtures. The runtime browser case separately uses actual HTTPS and SBF snapshots.
 function workflowObservation(status:string,student=WALLET){return {kind:"workflow_state",internship:"fixture-internship",milestone:"fixture-milestone",internshipExists:true,milestoneExists:true,
  status,student,verifier:"fixture-verifier",requirementsHash:"ab".repeat(32),rewardAmountRaw:"1000000",assignBy:"1800000100",submitBy:"1800000200",evidenceHash:status==="Submitted"?"cd".repeat(32):null,
- verifiedAt:null,completion:null,settledAt:null,vaultAmountRaw:"1000000",vaultClosed:false,slot:200,commitment:"confirmed",provenance:"offline_fixture",persisted:false,rewardPayment:"not_established"};}
+ verifiedAt:null,completion:null,settledAt:null,vaultAmountRaw:"1000000",vaultClosed:false,slot:200,commitment:"finalized",provenance:"offline_fixture",persisted:false,rewardPayment:"not_established"};}
 test("scope refresh renders labeled observations and edits clear stale status",async({page})=>{
  await browserFixture(page);await signIn(page);await page.getByRole("link",{name:"Organization workspace",exact:true}).click();
  const scope=page.getByRole("region",{name:"Observed workflow state",exact:true});
  await page.route(ORIGIN+"/api/v1/workflow/state",async route=>{expect(route.request().method()).toBe("POST");expect(route.request().postDataJSON()).toEqual({apiVersion:VERSION,cluster:"devnet",sponsor:WALLET,internshipId:"9",milestoneId:"1"});await route.fulfill({json:reply(workflowObservation("Created"),"offline_fixture")});});
  await scope.getByLabel("Internship ID to inspect",{exact:true}).fill("9");await scope.getByLabel("Milestone ID to inspect",{exact:true}).fill("1");
  await scope.getByRole("button",{name:"Refresh chain observation",exact:true}).click();await expect(scope.getByRole("heading",{name:"Created",exact:true})).toBeVisible();
- await expect(scope).toContainText("offline fixture");await expect(scope).toContainText("Reward payment remains not established");
+ await expect(scope).toContainText("offline fixture");await expect(scope).toContainText("This is a simulated observation.");
+ await expect(scope).toContainText("This does not confirm or finalize a specific transaction.");
+ await expect(scope).toContainText("Reward payment remains not established");
  await scope.getByLabel("Milestone ID to inspect",{exact:true}).fill("2");await expect(scope.getByRole("heading",{name:"Created",exact:true})).toHaveCount(0);
  await expect(page.getByRole("button",{name:"Sign & broadcast unavailable",exact:true})).toBeDisabled();
 });
@@ -359,7 +385,7 @@ test("admitted verification dispatch exposes only the existing job and clears it
 });
 
 test("Verified scope offers settlement review with the exact scope-only backend contract",async({page})=>{
- await browserFixture(page);await signIn(page);const scope=page.getByRole("region",{name:"Observed workflow state",exact:true});
+ await browserFixture(page);await page.getByRole("link",{name:"Organization workspace",exact:true}).click();await signIn(page);const scope=page.getByRole("region",{name:"Observed workflow state",exact:true});
  await page.route(ORIGIN+"/api/v1/workflow/state",route=>route.fulfill({json:reply(workflowObservation("Verified"),"offline_fixture")}));
  await scope.getByLabel("Recorded sponsor wallet",{exact:true}).fill("fixture-sponsor");await scope.getByLabel("Internship ID to inspect",{exact:true}).fill("9");await scope.getByLabel("Milestone ID to inspect",{exact:true}).fill("1");await scope.getByRole("button",{name:"Refresh chain observation",exact:true}).click();
  let sent=false;await page.route(ORIGIN+"/api/v1/workflow/review",async route=>{const q=route.request().postDataJSON();expect(q.operation).toBe("settle_milestone");expect(q.workflow).toEqual({apiVersion:VERSION,cluster:"devnet",sponsor:"fixture-sponsor",internshipId:"9",milestoneId:"1"});sent=true;await route.fulfill({json:reply({kind:"wallet_execution_review",state:"blocked",liveExecution:false,operation:"settle_milestone",wallet:WALLET,blockers:["missing_program"],deployment:null,messageBase64:null,rewardPayment:"not_established"},"unverified_devnet_rpc")});});
@@ -368,28 +394,43 @@ test("Verified scope offers settlement review with the exact scope-only backend 
 
 test("an old confirmation cannot change the active wallet review",async({page})=>{
  await organizationForm(page);await page.getByRole("button",{name:"Prepare organization instructions"}).click();
- await page.evaluate(()=>{(window as any).phantom.solana.request=async()=>({serialize:()=>new Uint8Array([1])});});
+ await page.evaluate(()=>{(window as any).phantom.solana.request=async()=>({serialize:()=>{const wire=new Uint8Array(69);wire[0]=1;wire[65]=1;return wire;}});});
  const provenance="unverified_devnet_rpc",prefix=ORIGIN+"/api/v1/workflow/";
  await page.route(prefix+"review",route=>route.fulfill({json:reply({kind:"wallet_execution_review",
   state:"ready_for_review",liveExecution:true,operation:route.request().postDataJSON().operation,wallet:WALLET,
-  reviewId:ID,messageBase58:"fixture",expiresAt:new Date(Date.now()+20000).toISOString(),messageBase64:null,
+  reviewId:ID,messageBase58:"fixture",expiresAt:new Date(Date.now()+20000).toISOString(),messageBase64:"AQAAAA==",
   deployment:null,blockers:[],rewardPayment:"not_established"},provenance)}));
  for(const [path,data] of Object.entries({
   authorize:{kind:"wallet_execution_authorization",liveExecution:true},
   revalidate:{kind:"wallet_execution_revalidation",liveExecution:false,state:"ready_for_review"},
   validate:{kind:"wallet_execution_signature",liveExecution:false,signature:"fixture"},
-  confirm:{kind:"wallet_execution_confirmation",state:"confirmed",signature:"fixture",rewardPayment:"not_established",retryAuthorized:false,explorerUrl:null},
+  confirm:{kind:"wallet_execution_confirmation",state:"confirmed",signature:"fixture",finalizedSlot:200,rewardPayment:"not_established",retryAuthorized:false,explorerUrl:null},
  }))await page.route(prefix+path,route=>route.fulfill({json:reply(data,provenance)}));
  let started!:()=>void,release!:()=>void;const sending=new Promise<void>(r=>started=r),held=new Promise<void>(r=>release=r);
  await page.route(prefix+"broadcast",async route=>{started();await held;await route.fulfill({json:reply({kind:"wallet_execution_submission",state:"submitted",signature:"fixture",retryAuthorized:false},provenance)});});
+ let stateReads=0;
+ await page.route(prefix+"state",route=>{
+  stateReads++;
+  const target=route.request().postDataJSON();
+  expect(target.internshipId).toBe("1");expect(target.milestoneId).toBe("2");
+  return route.fulfill({json:reply(workflowObservation("Created"),"offline_fixture")});
+ });
  await page.getByRole("button",{name:"create internship — review",exact:true}).click();
  const approve=page.getByRole("button",{name:"Approve transaction in wallet",exact:true});
  await approve.click();
  await page.getByRole("button",{name:"Broadcast signed transaction",exact:true}).click();await sending;
+ await expect(page.getByText("Submission requested. Waiting for Devnet confirmation.",{exact:false})).toBeVisible();
  await page.getByRole("button",{name:"create milestone — review",exact:true}).click();await expect(approve).toBeEnabled();
  const confirmed=page.waitForResponse(prefix+"confirm");release();await confirmed;
  await expect(page.getByText("Wallet execution state: ready for review.",{exact:false})).toBeVisible();
  await expect(approve).toBeEnabled();
+ expect(stateReads).toBe(0);
+
+ await approve.click();
+ await page.getByRole("button",{name:"Broadcast signed transaction",exact:true}).click();
+ await expect(page.getByText("Finalized at Devnet slot 200.",{exact:false})).toBeVisible();
+ await expect(page.getByRole("region",{name:"Observed workflow state"}).getByRole("heading",{name:"Created",exact:true})).toBeVisible();
+ expect(stateReads).toBe(1);
 });
 test("recovery validates nested payout evidence before rendering an exact reward",async({page})=>{
  await browserFixture(page);await signIn(page);await page.getByRole("link",{name:"Organization workspace",exact:true}).click();
@@ -408,4 +449,232 @@ test("recovery validates nested payout evidence before rendering an exact reward
  await expect(recovery.getByRole("alert")).toBeVisible();await expect(recovery.getByText(/Exact reward 10/)).toHaveCount(0);
  after="110";await recovery.getByRole("button",{name:"Recheck recorded transaction"}).click();
  await expect(recovery.getByText(/Exact reward 10/)).toBeVisible();
+});
+
+test("career marketplace posts, finds, applies, accepts and prepares evidence",async({browser})=>{
+ const org=await browser.newContext(),candidate=await browser.newContext();
+ try{
+  const sponsor=await org.newPage(),student=await candidate.newPage(),studentWallet="fixture-student-wallet";
+  let row:any;
+  const market=(action:string,wallet:string,body:any)=>{
+   if(action==="publish")row={...body,address:"fixture-milestone-pda",sponsor:wallet,applications:[],acceptedStudent:null};
+   if(action==="apply")row.applications=[{student:wallet,status:"Applied"}];
+   if(action==="accept"){row.applications[0].status="Accepted";row.acceptedStudent=body.student;}
+   return row?[structuredClone(row)]:[];
+  };
+  const a=await browserFixture(sponsor,{market}),b=await browserFixture(student,{market,wallet:studentWallet});
+  await sponsor.getByRole("link",{name:"For organisations"}).click();await signIn(sponsor);
+  await expect(sponsor.getByRole("heading",{name:"Organisation dashboard"})).toBeVisible();
+  await sponsor.getByRole("button",{name:"+ Post Internship",exact:true}).click();
+  const form=sponsor.locator(".posting-form");
+  for(const [name,value]of Object.entries({title:"Rehearsal listing",organization:"Demo Studio",skills:"JavaScript, CSS",note:"Hackathon task",assignBy:"2099-01-01T10:00"}))await form.locator('[name="'+name+'"]').fill(value);
+  await form.getByRole("button",{name:"Continue"}).click();
+  for(const [name,value]of Object.entries({requirements:"Implement sum",reward:"1.25",submitBy:"2099-01-02T10:00",owner:"fixture-owner",repository:"fixture-repository",manifest:'{"browser":"UI-only fixture"}'}))await form.locator('[name="'+name+'"]').fill(value);
+  await form.getByText("Advanced setup",{exact:true}).click();
+  for(const [name,value]of Object.entries({verifier:"3".repeat(32),internshipId:"4",milestoneId:"1"}))await form.locator('[name="'+name+'"]').fill(value);
+  await form.getByRole("button",{name:"Continue"}).click();
+  await expect(form.getByText("Demo Studio · 1.25 DEMO")).toBeVisible();
+  await form.getByRole("button",{name:"Publish listing"}).click();
+  await expect(sponsor.locator(".opportunity-card")).toHaveCount(1);
+  expect(row.terms.rewardAmountRaw).toBe("1250000");
+  await signIn(student);await expect(student.getByRole("heading",{name:"Student dashboard"})).toBeVisible();
+  await student.getByLabel("Search internships").fill("missing listing");
+  await expect(student.locator(".opportunity-card")).toHaveCount(0);
+  await student.getByLabel("Search internships").fill("demo studio");
+  await student.getByLabel("Skill",{exact:true}).selectOption("css");
+  await student.getByRole("button",{name:"View details"}).click();
+  await student.getByRole("button",{name:"Apply for internship"}).click();
+  await expect(student.getByText("Application applied.",{exact:true})).toBeVisible();
+  await sponsor.getByRole("button",{name:"Refresh listings"}).click();
+  await sponsor.getByRole("button",{name:"Manage",exact:true}).click();
+  await sponsor.getByRole("button",{name:"Accept applicant"}).click();
+  await expect(sponsor.getByRole("button",{name:"assign student — review"})).toBeVisible();
+  await student.getByRole("button",{name:"Refresh listings"}).click();
+  await expect(student.getByText(/organisation has selected you/)).toBeVisible();
+  await expect(student.getByRole("button",{name:"View assigned task"})).toHaveCount(0);
+  await student.route(ORIGIN+"/api/v1/workflow/state",route=>route.fulfill({json:reply({...workflowObservation("Assigned"),student:studentWallet,commitment:"finalized"},"offline_fixture")}));
+  await student.getByRole("button",{name:"Check milestone status"}).click();
+  await student.getByRole("button",{name:"View assigned task"}).click();
+  const submission=student.getByRole("region",{name:"Milestone workflow"});
+  await submission.getByText("Evidence details",{exact:true}).click();
+  for(const [name,value]of Object.entries({contributorId:"2002",commit:"cd".repeat(20),githubLogin:"fixture-student",
+    repositoryUrl:"https://github.com/fixture-owner/fixture-repository",prUrl:"https://github.com/wrong/repository/pull/7"}))await submission.locator('[name="'+name+'"]').fill(value);
+  await submission.getByRole("button",{name:"Submit work",exact:true}).click();
+  await expect(submission.getByRole("alert")).toContainText("repository recorded");
+  await submission.locator('[name="prUrl"]').fill("https://github.com/fixture-owner/fixture-repository/pull/7");
+  await submission.getByRole("button",{name:"Submit work",exact:true}).click();
+  await expect(submission.getByRole("region",{name:"Wallet execution review"})).toBeVisible();
+  const built=b.calls.find(c=>c.path.endsWith("/prepare"))!.body;
+  expect(built.evidence.nonce).toMatch(/^[a-f0-9]{64}$/);
+  expect(built.evidence.pullRequest).toBe(7);
+  expect([...a.calls,...b.calls].some(c=>/\/(authorize|broadcast|dispatch)$/.test(c.path))).toBe(false);
+ } finally{await org.close();await candidate.close();}
+});
+
+test("career landing, role selection and genuine receipt are distinct from examples",async({page})=>{
+ await browserFixture(page);
+ await page.goto(ORIGIN+"/");
+ await expect(page.getByRole("heading",{level:1})).toContainText("Find opportunities.");
+ await page.getByRole("link",{name:"I'm a Student"}).click();
+ await expect(page.getByRole("heading",{name:"Student dashboard"})).toBeVisible();
+ await page.getByRole("button",{name:"Continue as Student",exact:true}).click();
+ await expect(page.getByRole("button",{name:"Connect Phantom & sign in"})).toBeVisible();
+ await page.getByRole("link",{name:"Verification example"}).click();
+ await expect(page.getByRole("heading",{name:"Reward received — 1 DEMO"})).toBeVisible();
+ await expect(page.getByRole("link",{name:"Transaction details"})).toHaveCount(5);
+ await page.getByRole("link",{name:"Sample internships"}).click();
+ await expect(page.getByText("Fictional examples",{exact:true})).toBeVisible();
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
+
+for(const outcome of ["approved","rejected","provider error","backend failure","expired"])test("Phantom diagnostic stays sign-only with "+outcome,async({page})=>{
+  const fixture=await browserFixture(page);
+  const key="9".repeat(64);
+  let validated=0;
+  await page.route(ORIGIN+"/api/v1/wallet/phantom-compatibility",async route=>{
+    const body=route.request().postDataJSON();
+    if(body.wireBase64){
+      validated++;
+      const wire=Buffer.from(body.wireBase64,"base64");
+      expect(wire[0]).toBe(2);expect(wire.subarray(1,65).every(b=>b===0)).toBe(true);
+      if(outcome==="backend failure")return route.fulfill({status:503,json:reply(null,"none","application_unavailable")});
+      return route.fulfill({json:reply({kind:"phantom_compatibility_result",messageSha256:key,phantomSignatureVerified:true,withheldSignatureAbsent:true,broadcast:false},"unverified_devnet_rpc")});
+    }
+    return route.fulfill({json:reply({kind:"phantom_compatibility_review",reviewId:ID,wallet:WALLET,payer:"withheld",programId:"memo",
+      memo:"ProofOfWork Phantom compatibility test",feeLamports:10000,priorityMicroLamports:0,messageSha256:key,
+      expiresAt:new Date(Date.now()+(outcome==="expired"?-1000:90000)).toISOString(),messageBase64:"AgAAAA==",messageBase58:"diagnostic-fixture",broadcast:false},"unverified_devnet_rpc")});
+  });
+  await page.evaluate(({outcome})=>{
+    location.hash="phantom-check";
+    (window as any).diagnosticRequests=[];
+    (window as any).phantom.solana.request=async(q:any)=>{
+      (window as any).diagnosticRequests.push(q.method);
+      if(outcome==="rejected")throw Object.assign(Error("Rejected"),{code:4001});
+      if(outcome==="provider error")throw Object.assign(Error("redacted message"),{code:-32602});
+      const wire=new Uint8Array(133);wire[0]=2;wire[65]=1;wire[129]=2;
+      return {serialize:()=>wire};
+    };
+  },{outcome});
+  await signIn(page);
+  await page.getByRole("button",{name:"Prepare exact diagnostic message"}).click();
+  await expect(page.getByText("withheld",{exact:true})).toBeVisible();
+  expect(await page.evaluate(()=>(window as any).diagnosticRequests)).toEqual([]);
+  await page.getByRole("button",{name:"Request Phantom sign-only approval"}).click();
+  const expected={approved:/PASS. Phantom/,rejected:/Phantom reports that you rejected/,"provider error":/Phantom request failed.*-32602/,
+    "backend failure":/Server verification failed.*HTTP 503/,expired:/Preflight failed.*expired/};
+  await expect(page.getByText(expected[outcome as keyof typeof expected]).first()).toBeVisible();
+  expect(validated).toBe(["approved","backend failure"].includes(outcome)?1:0);
+  expect(await page.evaluate(()=>(window as any).diagnosticRequests)).toEqual(outcome==="expired"?[]:["signTransaction"]);
+  if(outcome==="provider error")await expect(page.getByText("redacted message")).toHaveCount(0);
+  expect(fixture.calls.some(c=>/broadcast|authorize/.test(c.path))).toBe(false);
+});
+
+test("paired fee-payer review requires separate signing and submission approvals",async({page})=>{
+  const feePayer="1".repeat(31)+"2",authority="1".repeat(31)+"3",provenance="unverified_devnet_rpc";
+  const compiled=Buffer.alloc(68);compiled[0]=2;compiled[3]=2;compiled[35]=1;compiled[67]=2;
+  await browserFixture(page,{wallet:feePayer});
+  let payerSigned=false,submitted=false,authorizations=0,validated=0;
+  const review={kind:"wallet_execution_review",state:"ready_for_review",reviewId:ID,wallet:authority,feePayer,
+    operation:"create_internship",messageBase64:compiled.toString("base64"),messageBase58:"pair-fixture",
+    expiresAt:new Date(Date.now()+90000).toISOString(),liveExecution:true,feeLamports:10000,rentLamports:899160,
+    priorityMicroLamports:0,instructions:[]};
+  const prefix=ORIGIN+"/api/v1/workflow/pair-";
+  await page.route(prefix+"*",route=>{
+    const path=new URL(route.request().url()).pathname.split("pair-")[1];
+    const body=route.request().postDataJSON();
+    expect(body.reviewId).toBe(ID);
+    if(path==="status")return route.fulfill({json:reply({kind:"wallet_pair_status",review,authoritySigned:true,payerSigned,submitted,broadcastAllowed:payerSigned},provenance)});
+    if(path==="authorize"){authorizations++;return route.fulfill({json:reply({kind:"wallet_pair_progress",state:"awaiting_fee_payer_signature"},provenance)});}
+    if(path==="validate"){
+      const wire=Buffer.from(body.wireBase64,"base64");expect(wire[0]).toBe(2);
+      expect(wire.subarray(65,129).every(byte=>byte===0)).toBe(true);
+      validated++;payerSigned=true;
+      return route.fulfill({json:reply({kind:"wallet_pair_progress",state:"ready_for_guarded_submission"},provenance)});
+    }
+    expect(body.wireBase64).toBeUndefined();
+    if(path==="broadcast"){submitted=true;return route.fulfill({json:reply({kind:"wallet_execution_submission",state:"submitted",signature:"pair-fixture",retryAuthorized:false},provenance)});}
+    return route.fulfill({json:reply({kind:"wallet_execution_confirmation",state:"confirmed",signature:"pair-fixture",
+      finalizedSlot:200,rewardPayment:"not_established",retryAuthorized:false,explorerUrl:null},provenance)});
+  });
+  await page.evaluate(()=>{
+    location.hash="verifier";
+    (window as any).phantom.solana.request=async(q:{method:string;params:{message:string}})=>{
+      if(q.method!=="signTransaction")throw new Error("Unexpected wallet method");
+      const alphabet="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+      let encoded=0n;
+      for(const c of q.params.message)encoded=encoded*58n+BigInt(alphabet.indexOf(c));
+      const raw:number[]=[];
+      while(encoded){raw.unshift(Number(encoded&255n));encoded>>=8n;}
+      const wire=Uint8Array.from(raw);
+      if(wire[0]!==2||!wire.subarray(1,129).every(byte=>byte===0))throw new Error("The other signature was disclosed");
+      wire[1]=1;
+      return {serialize:()=>wire};
+    };
+  });
+  await signIn(page);
+  await page.getByLabel("Paired review ID").fill(ID);
+  await page.getByRole("button",{name:"Load paired review"}).click();
+  const send=page.getByRole("button",{name:"Authorize final Devnet submission"});
+  await expect(send).toBeDisabled();
+  await page.getByRole("button",{name:"Authorize fee-payer signature in Phantom"}).click();
+  await expect(send).toBeEnabled();
+  expect(authorizations).toBe(1);expect(validated).toBe(1);expect(submitted).toBe(false);
+  await send.click();
+  await expect(page.getByText("Transaction submitted. Finalization pending.")).toBeVisible();
+  await expect(send).toBeDisabled();
+  await page.getByRole("button",{name:"Check finalized confirmation"}).click();
+  await expect(page.getByText("Finalized successfully on Devnet.")).toBeVisible();
+});
+
+test("operator-prepared review surfaces an expired draft without invoking Phantom",async({page})=>{
+  const fixture=await browserFixture(page);
+  await page.route(ORIGIN+"/api/v1/workflow/pair-prepared-review",route=>{
+    expect(route.request().postDataJSON()).toEqual({apiVersion:VERSION,cluster:"devnet"});
+    return route.fulfill({status:400,json:reply(null,"none","invalid_deadlines")});
+  });
+  await page.evaluate(()=>{location.hash="verifier";});
+  await signIn(page);
+  await page.getByRole("button",{name:"Review operator-prepared transaction"}).click();
+  await expect(page.getByRole("alert")).toContainText("The prepared draft has expired dates.");
+  await expect(page.getByRole("button",{name:"Approve authority signature in Phantom"})).toHaveCount(0);
+  expect(fixture.calls.some(c=>/pair-(authorize|broadcast)$/.test(c.path))).toBe(false);
+});
+
+test("career operator switches wallets without duplicating review controls",async({page})=>{
+  await browserFixture(page);
+  await page.evaluate(()=>{location.hash="verifier";});
+  await signIn(page);
+  const paired=page.getByRole("region",{name:"Paired Devnet transaction"});
+  await expect(paired).toHaveCount(1);
+  await paired.getByLabel("Paired review ID").fill(ID);
+  await page.evaluate(()=>{(window as any).changeWallet();});
+  await expect(paired).toHaveCount(0);
+  await signIn(page);
+  await expect(paired).toHaveCount(1);
+  await expect(paired.getByLabel("Paired review ID")).toHaveValue("");
+  await expect(page.getByRole("region",{name:"Independent attestation wallet approvals"})).toHaveCount(1);
+});
+
+test("career progress distinguishes verification, confirmation and finalized rewards",async({page})=>{
+ const listing={address:"fixture-milestone-pda",sponsor:"fixture-sponsor",organization:"Demo Studio",skills:"JavaScript",
+  requirements:"Implement sum",terms:{title:"Test internship",note:"A rehearsal task",verifier:"fixture-verifier",internshipId:"4",milestoneId:"1",
+    rewardAmountRaw:"1000000",assignBy:"4070923200",submitBy:"4071009600",owner:"fixture-owner",repository:"fixture-repository",manifest:"{}"},
+  applications:[{student:WALLET,status:"Accepted"}],acceptedStudent:WALLET};
+ await browserFixture(page,{market:()=>[listing]});
+ await signIn(page);
+ await page.getByRole("button",{name:"View details"}).click();
+ let phase="Submitted",commitment="finalized",balance="0";
+ await page.route(ORIGIN+"/api/v1/workflow/state",route=>route.fulfill({json:reply({
+  ...workflowObservation(phase),student:WALLET,commitment,studentDemoAtaBalanceRaw:balance
+ },"offline_fixture")}));
+ const check=page.getByRole("button",{name:"Check milestone status"});
+ const state=page.getByRole("region",{name:"Observed workflow state"});
+ await check.click();await expect(state.getByRole("heading",{name:"Work submitted",exact:true})).toBeVisible();
+ phase="Verified";await check.click();await expect(state.getByRole("heading",{name:"Verified",exact:true})).toBeVisible();
+ phase="Settled";commitment="confirmed";await check.click();await expect(state.getByRole("heading",{name:"Awaiting final confirmation"})).toBeVisible();
+ await expect(state.getByRole("heading",{name:"Milestone paid"})).toHaveCount(0);
+ commitment="finalized";balance="1000000";await check.click();
+ await expect(state.getByRole("heading",{name:"Milestone paid"})).toBeVisible();
+ await expect(state.getByText("Wallet reward balance: 1 DEMO.")).toBeVisible();
+ await expect(state.getByText("Simulated observation.")).toBeVisible();
 });

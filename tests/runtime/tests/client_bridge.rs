@@ -1718,6 +1718,29 @@ fn controlled_send(w: &mut Worker, f: &mut Fixture, op: &str, action: &str, conf
     controlled_browser_call(w, f, confirm_op, action, confirmation);
 }
 #[test]
+fn browser_guarded_distinct_fee_payer_creates_internship_on_real_sbf() {
+    let mut w = Worker::new();
+    let mut f = Fixture::new();
+    signed(&mut f);
+    let plan =
+        controlled_browser_call(&mut w, &f, "browser-controlled-pair-start", "", Value::Null);
+    f.set_time(plan["nowUnixSeconds"].as_i64().unwrap());
+    f.internship = plan["organization"]["internship"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    controlled_send(
+        &mut w,
+        &mut f,
+        "browser-controlled-pair-wallet",
+        "create_internship",
+        "browser-controlled-pair-confirm",
+    );
+    assert!(f.svm.get_account(&f.internship).is_some());
+    browser_call(&mut w, &f, "browser-stop", "");
+}
+#[test]
 fn browser_controlled_phantom_two_signers_and_real_sbf_journey() {
     let mut w = Worker::new();
     let mut f = Fixture::new();
@@ -1763,6 +1786,19 @@ fn browser_controlled_phantom_two_signers_and_real_sbf_journey() {
         "browser-controlled-attest-confirm",
     );
     browser_call(&mut w, &f, "browser-observe", "Verified");
+    // A fresh student may have a prefunded system account at the canonical ATA.
+    // The real browser review must include atomic ATA provisioning plus settlement.
+    assert_eq!(f.token_amount(f.student_ata), 0);
+    f.svm
+        .set_account(
+            f.student_ata,
+            solana_account::Account {
+                lamports: 890_880,
+                owner: solana_sdk_ids::system_program::ID,
+                ..Default::default()
+            },
+        )
+        .unwrap();
     controlled_send(
         &mut w,
         &mut f,

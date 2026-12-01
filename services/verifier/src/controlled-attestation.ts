@@ -1,9 +1,11 @@
+import { describeInstruction } from "./workflow-preparation.js";
+import { combineWalletSignatures, verifyWalletWire } from "./signed-wallet-wire.js";
 import {AttestationError} from "./attestation.js";
 /** Thin production handoff: the existing verifier, authorizer and exact-message policy remain authoritative.
  * The two human signers use separate authenticated Phantom sessions. No server key custody.
  */
 import { randomUUID } from "node:crypto";
-import { Transaction, PublicKey, Message } from "@solana/web3.js";
+import { Message, PublicKey, Transaction } from "@solana/web3.js";
 import {
   LifecycleStore,
   type VerificationJob,
@@ -69,15 +71,18 @@ export interface AttestationReview {
   feePayer: string;
   verifier: string;
   messageBase58: string;
+  messageBase64: string;
   expiresAt: string;
   liveExecution: boolean;
   signatureCount: number;
   feeLamports: number;
+  priorityMicroLamports: 0;
+  instructions: ReturnType<typeof describeInstruction>[];
   scopeDigest: string;
   operationKey: string;
 }
 export class ControlledAttestation {
-  readonly #confirmations=new Map<string,{kind:"attestation_confirmation";state:"confirmed"|"failed";signature:string;retryAuthorized:false}>();
+  readonly #confirmations=new Map<string,{kind:"attestation_confirmation";state:"confirmed"|"failed";signature:string;retryAuthorized:false;finalizedSlot?:number}>();
   readonly #tasks = new Map<string, Promise<void>>();
   readonly #candidates = new Map<string, Candidate>();
   constructor(
@@ -398,12 +403,15 @@ export class ControlledAttestation {
       feePayer: c.scope.wallet,
       verifier: c.scope.additionalSigner!,
       messageBase58: base58(c.policy.message),
+      messageBase64: c.policy.message.toString("base64"),
       expiresAt: new Date(
         this.wall() + c.policy.expiresAtMs - this.now()
       ).toISOString(),
       liveExecution: true,
       signatureCount: c.signatures.size,
       feeLamports: c.scope.fee,
+      priorityMicroLamports: 0,
+      instructions: Transaction.populate(Message.from(c.policy.message)).instructions.map(describeInstruction),
       scopeDigest: c.scope.scopeDigest,
       operationKey: c.scope.operationKey,
     };
@@ -432,25 +440,9 @@ export class ControlledAttestation {
     const c = this.candidate(jobId, wallet);
     await this.fresh(c);
     check(c.authorized.has(wallet), "signing_not_authorized");
-    check(typeof wireBase64 === "string" && wireBase64.length <= 1700);
-    const wire = Buffer.from(wireBase64, "base64"),
-      tx = Transaction.from(wire);
-    check(
-      wire.toString("base64") === wireBase64 &&
-        wire.length <= 1232 &&
-        tx.serializeMessage().equals(c.policy.message) &&
-        tx.signatures.length === 2 &&
-        tx.signatures[0]!.publicKey.toBase58() === c.scope.wallet &&
-        tx.signatures[1]!.publicKey.toBase58() === c.scope.additionalSigner &&
-        tx.verifySignatures(false) &&
-        tx
-          .serialize({ requireAllSignatures: false, verifySignatures: false })
-          .equals(wire),
-      "transaction_substitution"
-    );
-    const signature = tx.signatures.find(
-      (s) => s.publicKey.toBase58() === wallet
-    )?.signature;
+    const required = [c.scope.wallet, c.scope.additionalSigner!];
+    const { signatures } = verifyWalletWire(wireBase64, c.policy.message, required, true);
+    const signature = signatures[required.indexOf(wallet)];
     check(signature, "missing_signature");
     check(!c.signatures.has(wallet), "attempt_consumed");
     await this.actions.current(c.id,c.scope,c.policy.message,c.approval);
@@ -471,14 +463,7 @@ export class ControlledAttestation {
     };
   }
   private wire(c: Candidate, signatures = c.signatures) {
-    const tx = Transaction.populate(Message.from(c.policy.message));
-    for (const [wallet, signature] of signatures)
-      tx.addSignature(new PublicKey(wallet), signature);
-    check(
-      signatures.size === 2 && tx.verifySignatures(),
-      "missing_signature"
-    );
-    return tx.serialize();
+    return combineWalletSignatures(c.policy.message, [c.scope.wallet, c.scope.additionalSigner!], signatures);
   }
   async broadcast(jobId: string, wallet: string, assertActive: () => void) {
     const c = this.candidate(jobId, wallet);
@@ -503,6 +488,7 @@ export class ControlledAttestation {
       signature = base58(wire.subarray(1, 65));
     const known=this.#confirmations.get(jobId);if(known){check(known.signature===signature,"transaction_substitution");return structuredClone(known);}
     let state: "confirmed" | "failed" | "unknown" = "unknown";
+    let finalizedSlot: number | undefined;
     try {
       check(
         (await this.rpc.call("getGenesisHash")) === SETTLEMENT_DEVNET_GENESIS
@@ -514,7 +500,7 @@ export class ControlledAttestation {
         s = statuses?.value?.[0];
       if (
         s &&
-        ["confirmed", "finalized"].includes(s.confirmationStatus) &&
+        s.confirmationStatus === "finalized" &&
         Number.isSafeInteger(s.slot) &&
         s.slot >= 0 &&
         statuses.context?.slot >= s.slot &&
@@ -524,7 +510,7 @@ export class ControlledAttestation {
           signature,
           {
             encoding: "base64",
-            commitment: "confirmed",
+            commitment: "finalized",
             maxSupportedTransactionVersion: 0,
           },
         ]);
@@ -560,17 +546,20 @@ export class ControlledAttestation {
               observed.verifiedAt
           );
           state = "confirmed";
+          finalizedSlot = s.slot;
         }
       }
     } catch {}
     state=this.actions.recordConfirmation(c.id, signature, state);
-    if(state!=="unknown")this.#confirmations.set(jobId,{kind:"attestation_confirmation",state,signature,retryAuthorized:false});
-    return {
+    const receipt = {
       kind: "attestation_confirmation" as const,
       state,
       signature,
       retryAuthorized: false as const,
+      ...(state==="confirmed"&&finalizedSlot!==undefined?{finalizedSlot}:{}),
     };
+    if(state!=="unknown")this.#confirmations.set(jobId,{...receipt,state});
+    return receipt;
   }
   async drain() {
     await Promise.all(this.#tasks.values());

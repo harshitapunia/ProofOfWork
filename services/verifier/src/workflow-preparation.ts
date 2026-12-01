@@ -43,11 +43,12 @@ function address(v: unknown): string {
   } catch { throw new WalletAuthError("invalid_wallet", 400); }
 }
 const TERM_FIELDS = ["title", "note", "sponsor", "student", "verifier", "internshipId", "milestoneId", "rewardAmountRaw", "assignBy", "submitBy", "owner", "repository", "manifest"];
-function terms(value: unknown): WorkflowTerms {
+function terms(value: unknown, allowUnassigned = false): WorkflowTerms {
   const t = fields(value, TERM_FIELDS);
   valid(TERM_FIELDS.every(k => typeof t[k] === "string"));
   valid(t.title.trim().length > 0 && t.title.length <= 120 && t.note.length <= 1000, "invalid_description");
-  for (const k of ["sponsor", "student", "verifier"]) address(t[k]);
+  for (const k of ["sponsor", "verifier"]) address(t[k]);
+  if (!allowUnassigned || t.student !== "") address(t.student);
   valid(new Set([t.sponsor, t.student, t.verifier]).size === 3, "invalid_assignment");
   integer(t.internshipId); integer(t.milestoneId); integer(t.rewardAmountRaw, true);
   const a = integer(t.assignBy, true, 0x7fffffffffffffffn), b = integer(t.submitBy, true, 0x7fffffffffffffffn);
@@ -57,17 +58,19 @@ function terms(value: unknown): WorkflowTerms {
   try { parseManifest(Buffer.from(t.manifest)); } catch { throw new WalletAuthError("invalid_manifest", 400); }
   return { ...t } as WorkflowTerms;
 }
+export function describeInstruction(i: TransactionInstruction) {
+  return { programId: i.programId.toBase58(), keys: i.keys.map(k => ({ pubkey: k.pubkey.toBase58(), isSigner: k.isSigner, isWritable: k.isWritable })), dataBase64: i.data.toString("base64") };
+}
 function step(action: string, feePayer: string, ix: TransactionInstruction) {
   // Construct the real SDK transaction without inventing a recent blockhash. It cannot yet be signed or broadcast.
   const transaction = new Transaction(); transaction.feePayer = new PublicKey(feePayer); transaction.add(ix);
-  return { action, feePayer, instructions: transaction.instructions.map(i => ({ programId: i.programId.toBase58(),
-    keys: i.keys.map(k => ({ pubkey: k.pubkey.toBase58(), isSigner: k.isSigner, isWritable: k.isWritable })), dataBase64: i.data.toString("base64") })) };
+  return { action, feePayer, instructions: transaction.instructions.map(describeInstruction) };
 }
 export function prepareWorkflow(input: unknown, sessionWallet: string, nowSeconds = BigInt(Math.floor(Date.now() / 1000))): WorkflowPreparation {
   const v = fields(input, ["apiVersion", "cluster", "action", "terms", ...(typeof input === "object" && input !== null && (input as any).action === "submission" ? ["evidence"] : [])]);
   valid(v.apiVersion === APPLICATION_API_VERSION && v.cluster === "devnet" && ["organization", "submission"].includes(v.action));
   // Sponsor identity comes exclusively from the server-verified session, never a form's role selection.
-  const t = terms(v.terms); const wallet = address(sessionWallet);
+  const t = terms(v.terms, v.action === "organization"); const wallet = address(sessionWallet);
   if (wallet !== (v.action === "organization" ? t.sponsor : t.student)) throw new WalletAuthError("workflow_forbidden", 403);
   const { manifest, hash } = parseManifest(Buffer.from(t.manifest));
   const common = { sponsor: t.sponsor, internshipId: integer(t.internshipId), milestoneId: integer(t.milestoneId) };
@@ -80,8 +83,8 @@ export function prepareWorkflow(input: unknown, sessionWallet: string, nowSecond
     steps = [step("create_internship", wallet, createInternshipInstruction(common)),
       step("create_milestone", wallet, createMilestoneInstruction({ ...common, rewardAmount: BigInt(t.rewardAmountRaw),
         requirementsHash: hash, assignBy: BigInt(t.assignBy), submitBy: BigInt(t.submitBy), verifier: t.verifier, nowUnixSeconds: nowSeconds })),
-      step("fund_milestone", wallet, fundMilestoneInstruction(common)),
-      step("assign_student", wallet, assignStudentInstruction({ ...common, student: t.student }))];
+      step("fund_milestone", wallet, fundMilestoneInstruction(common))];
+    if (t.student) steps.push(step("assign_student", wallet, assignStudentInstruction({ ...common, student: t.student })));
   } else {
     valid(nowSeconds < BigInt(t.submitBy), "invalid_deadlines");
     const e = fields(v.evidence, ["contributorId", "commit", "nonce", "pullRequest"]);

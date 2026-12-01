@@ -1,0 +1,70 @@
+/* Layout and colour for the internship experience. Existing controls retain focus styles. */
+.career-app{--accent:#1554b2;--navy:#112747;--slate:#425775;--line:#d8e2ef;--surface:#f2f6fc;background:#f6f8fc;color:var(--navy);min-height:100vh;font-family:Inter,"Segoe UI",system-ui,sans-serif}
+.career-app .container{width:min(1160px,calc(100% - 48px));margin-inline:auto;max-width:none}
+.career-app .career-nav{background:#fff;border-bottom:1px solid var(--line)}
+.career-nav-inner,.career-footer{display:flex;justify-content:space-between;align-items:center;gap:18px;min-height:70px}
+.career-nav nav,.career-footer nav{display:flex;gap:24px;flex-wrap:wrap}
+.career-app nav a{font-size:.94rem;color:var(--slate);text-decoration:none}
+.career-app nav a:hover,.career-app nav a[aria-current]{color:#12478d;text-decoration:underline;text-underline-offset:.35em}
+.career-app .brand{color:var(--navy)}
+.career-app .mark{background:#1554b2;color:white}
+.career-app .button,.career-app button:not(.quiet){background:#1554b2;color:#fff;border:1px solid #1554b2;border-radius:9px;min-height:44px}
+.career-app .button:hover,.career-app button:not(.quiet):hover{background:#123f87;color:white}
+.career-app .quiet,.career-app .secondary{border:1px solid #bdcce0;background:#fff;color:var(--navy);border-radius:9px;min-height:44px}
+.career-app .quiet:hover,.career-app .secondary:hover{background:#e8f0fb;color:var(--navy)}
+.career-app button:disabled{opacity:.55;cursor:not-allowed}
+.career-app :focus-visible{outline:3px solid #2570da;outline-offset:4px}
+.career-hero{padding:70px 0 64px;background:linear-gradient(125deg,#fff 15%,#edf4ff 100%);border-bottom:1px solid var(--line)}
+.career-hero-grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(0,1fr);align-items:center;gap:56px}
+.career-app h1{font-weight:760;font-size:clamp(2.1rem,5.5vw,4.6rem);letter-spacing:-.05em;line-height:1.04;margin:.15em 0 .35em}
+.career-hero h1 span,.career-app .text-link{color:#1554b2}
+.career-app h2,.career-app h3,.career-app h4{letter-spacing:-.025em;line-height:1.2}
+.career-app .eyebrow{font-weight:700;color:#1554b2;font-size:.9rem;margin:0 0 .55rem}
+.hero-intro{font-size:1.15rem;max-width:53ch;color:var(--slate);margin:1.2rem 0 1.6rem}
+.journey-card,.guide-grid article,.opportunity-card,.opportunity-detail,.posting-form,.dashboard-metrics article,.sign-in-card,.empty-card{min-width:0;background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px}
+.journey-card{box-shadow:0 8px 32px #142c5620;padding:28px}
+.journey-card ol{list-style:none;padding:0;margin:1.1rem 0}
+.journey-card li{display:grid;gap:3px;border-top:1px solid var(--line);padding:.82rem 0}
+.journey-card li span,.guide-grid p,.opportunity-card p{color:var(--slate)}
+.journey-icon,.org-mark{display:inline-grid;place-items:center;width:42px;height:42px;background:#e5effe;color:#174b95;border-radius:10px;font-weight:800}
+.platform-guide{padding:44px 0 50px}
+.guide-grid,.opportunity-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:16px}
+.career-app .page-content{width:min(1160px,calc(100% - 48px));max-width:none;margin:auto;padding:34px 0 48px;display:block;min-height:60vh}
+.career-app .page-heading{display:flex;justify-content:space-between;align-items:flex-start;gap:20px;margin:0 0 24px}
+.career-app .page-heading h1,.receipt-page h1{font-size:clamp(2rem,4vw,3.35rem)}
+.career-app .page-heading p{color:var(--slate)}
+.career-app .network,.career-app .status,.skill-tags li{color:#164684;background:#e8f0fc;border:0;border-radius:999px;padding:.35rem .75rem;font-size:.87rem}
+.career-app .network{white-space:nowrap}
+.career-panel,.career-app .wallet-panel,.opportunity-detail,.workspace-tools,.milestone-panel,.career-app .api-reader,.career-app [aria-label="Paired Devnet transaction"]{margin-top:18px}
+.career-app .wallet-panel,.career-app [aria-label="Paired Devnet transaction"],.milestone-panel,.career-app .api-reader{background:#fff;border:1px solid var(--line);border-radius:14px;padding:20px}
+.dashboard-tabs{display:flex;gap:8px;flex-wrap:wrap;margin:0 0 20px}
+.dashboard-tabs [aria-pressed=true]{background:#dceaff;color:#123c77;border-color:#80a9e3;font-weight:700}
+.dashboard-metrics{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;margin-bottom:18px}
+.dashboard-metrics article strong{display:block;font-size:2rem;margin-top:.3rem}
+.search-fields{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:14px;margin:14px 0}
+.career-app input,.career-app textarea,.career-app select{min-width:0;max-width:100%;background:#fff;color:var(--navy);border:1px solid #aebfd6;border-radius:8px;font:inherit}
+.career-app select{width:100%;min-height:44px;padding:.5rem}
+.card-strap{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:14px}
+.opportunity-card h3{margin-bottom:.25rem}
+.skill-tags{list-style:none;margin:.65rem 0;padding:0;display:flex;gap:6px;flex-wrap:wrap}
+.skill-tags li{background:#f0f3f8;color:#334c70}
+.applicant-list{padding:0;list-style:none}
+.applicant-list li{display:flex;align-items:center;gap:14px;margin:10px 0}
+.posting-form{margin:18px 0}
+.posting-form fieldset{padding:0;border:0;min-width:0}
+.posting-form fieldset[hidden]{display:none}
+.posting-form legend{font-weight:700;margin-bottom:.75rem}
+.posting-steps,.progress-timeline,.receipt-timeline{padding:0;list-style:none}
+.posting-steps,.progress-timeline{display:flex;gap:10px;flex-wrap:wrap;margin:.9rem 0}
+.posting-steps li,.progress-timeline li{border-left:3px solid #b4c4d9;padding:.3rem .6rem;background:#f3f6fa}
+.posting-steps li[aria-current],.progress-timeline li.reached{border-color:#1554b2;color:#12478d;background:#e8f1ff}
+.receipt-timeline li{display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;padding:14px;border-bottom:1px solid var(--line);background:#fff}
+.career-app summary{cursor:pointer;color:#12478d;padding:.35rem 0}
+.career-app details{margin:.55rem 0}
+.career-app code,.career-app pre,.career-app dd{overflow-wrap:anywhere}
+.career-app pre{white-space:pre-wrap}
+.career-footer{border-top:1px solid var(--line);padding:20px 0;color:var(--slate)}
+@media(max-width:950px){.opportunity-grid,.guide-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.career-hero-grid{gap:24px}}
+@media(max-width:680px){.career-app .container,.career-app .page-content{width:calc(100% - 28px)}.career-nav-inner,.career-footer{flex-wrap:wrap;gap:12px;padding:12px 0}
+.career-nav nav{order:3;width:100%;gap:15px}.career-hero{padding:36px 0}.career-hero-grid,.opportunity-grid,.guide-grid{grid-template-columns:1fr}.dashboard-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}
+.career-app .page-heading{flex-wrap:wrap}.search-fields,.receipt-timeline li,.career-app .workflow-grid{grid-template-columns:1fr}.career-app .actions{flex-wrap:wrap}.career-app .actions>*{max-width:100%}.journey-card{padding:20px}}

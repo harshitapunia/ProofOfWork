@@ -1,4 +1,4 @@
-import { Transaction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Transaction } from "@solana/web3.js";
 import { AttestationAuthorizer, buildAttestMilestoneInstruction } from "./attestation.js";
 import type { AttestationStateReader } from "./attestation-chain.js";
 import { key } from "./commitments.js";
@@ -42,7 +42,7 @@ export class AttestationTransactionCoordinator {
     config: TransactionPolicyConfig, private readonly boundary: MockMessageBoundary | PolicySimulationBoundary | ControlledPhantomBoundary,
     private readonly blockhashes: TrustedBlockhashSource = new DevnetBlockhashSource(),
     now: () => number = () => performance.now(), private readonly guard?: CoordinationGuard) {
-    this.#config = Object.freeze({ ...config });
+    this.#config = Object.freeze({ ...config, explicitZeroPriorityFee: boundary.mode==="controlled-phantom" });
     this.checkBoundary();
     this.#authorizer = new AttestationAuthorizer(service, chain, this.#config.verifier, now, () => { this.guard?.assertCurrent(); this.guard?.verified(); });
     this.#policy = new AttestationTransactionPolicy(this.#authorizer, chain, blockhashes, this.#config, now);
@@ -72,8 +72,9 @@ export class AttestationTransactionCoordinator {
     const instruction = buildAttestMilestoneInstruction(state, this.#config.verifier);
     const observation = await this.blockhashes.read();
     this.guard?.assertCurrent();
-    const transaction = new Transaction({ feePayer: key(this.#config.feePayer), recentBlockhash: observation.blockhash })
-      .add(instruction);
+    const transaction = new Transaction({ feePayer: key(this.#config.feePayer), recentBlockhash: observation.blockhash });
+    if (this.#config.explicitZeroPriorityFee) transaction.add(ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}));
+    transaction.add(instruction);
     const proposal = transaction.serialize({ requireAllSignatures: false, verifySignatures: false });
     const expectedMessage = transaction.serializeMessage();
     const approval = await this.#policy.authorize(ticket, proposal);
