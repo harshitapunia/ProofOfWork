@@ -18,6 +18,7 @@ function validWalletConfirmation(d: any): boolean {
       && ["student","mint","sponsorDestination","completion"].every(k=>typeof d.settlement[k]==="string")
       && ["rewardAmountRaw","studentBeforeRaw","studentAfterRaw","sponsorSurplusRaw","rentReturnedRaw"].every(k=>typeof d.settlement[k]==="string"&&/^(0|[1-9][0-9]*)$/.test(d.settlement[k]))
       && BigInt(d.settlement.studentAfterRaw)-BigInt(d.settlement.studentBeforeRaw)===BigInt(d.settlement.rewardAmountRaw)))
+    && (d.finalizedSlot===undefined || (d.state==="confirmed" && Number.isSafeInteger(d.finalizedSlot) && d.finalizedSlot>=0))
     && d.retryAuthorized === false && (d.explorerUrl === null || typeof d.explorerUrl === "string");
 }
 export async function request<T>(path: string, kind: string, body?: object, signal?: AbortSignal): Promise<Observation<T>> {
@@ -34,16 +35,33 @@ export async function request<T>(path: string, kind: string, body?: object, sign
     throw new ApiError("invalid_api_response");
   const d = value.data;
   const strings = (...keys: string[]) => keys.every(k => typeof d[k] === "string");
-  const valid = kind === "workflow_state" ? strings("internship","milestone","provenance") && ["offline_fixture","unverified_devnet_rpc"].includes(d.provenance)
+  const valid = kind === "phantom_compatibility_review" ? strings("reviewId","wallet","payer","programId","memo","messageSha256","expiresAt","messageBase64","messageBase58")
+    && d.broadcast===false && d.wallet!==d.payer && d.feeLamports===10000 && d.priorityMicroLamports===0 && /^[a-f0-9]{64}$/.test(d.messageSha256)
+    : kind === "phantom_compatibility_result" ? strings("messageSha256") && /^[a-f0-9]{64}$/.test(d.messageSha256)
+    && d.phantomSignatureVerified===true && d.withheldSignatureAbsent===true && d.broadcast===false
+    : kind === "marketplace" ? value.provenance === "local_marketplace" && Array.isArray(d.listings)
+    : kind === "workflow_state" ? strings("internship","milestone","provenance") && ["offline_fixture","unverified_devnet_rpc"].includes(d.provenance)
     && d.provenance===value.provenance && ["student","verifier","requirementsHash","rewardAmountRaw","assignBy","submitBy","evidenceHash","verifiedAt","completion","settledAt","vaultAmountRaw"].every(k=>d[k]===null||typeof d[k]==="string")
-    && (d.vaultClosed===null||typeof d.vaultClosed==="boolean") && Number.isSafeInteger(d.slot) && d.slot>=0 && d.commitment==="confirmed" && d.persisted===false && typeof d.internshipExists==="boolean" && typeof d.milestoneExists==="boolean"
+    && (d.studentDemoAtaBalanceRaw==null || (typeof d.studentDemoAtaBalanceRaw==="string" && /^(0|[1-9][0-9]*)$/.test(d.studentDemoAtaBalanceRaw)))
+    && (d.vaultClosed===null||typeof d.vaultClosed==="boolean") && Number.isSafeInteger(d.slot) && d.slot>=0 && ["confirmed","finalized"].includes(d.commitment) && d.persisted===false && typeof d.internshipExists==="boolean" && typeof d.milestoneExists==="boolean"
     && (d.status===null || ["Created","Funded","Assigned","Submitted","Verified","Settled","Refunded"].includes(d.status)) && d.rewardPayment==="not_established"
     : kind === "workflow_verification_job" ? ["offline-test-only","controlled-devnet"].includes(d.mode) && strings("jobId","milestone","state") && ["none","passed","rejected"].includes(d.verificationOutcome) && d.persisted===true && d.attestation==="not_authorized" && d.rewardPayment==="not_established" && d.retryAuthorized===false
     : kind === "verification_handoff" ? d.request && typeof d.request==="object" && ["unavailable","contributor_admission_required"].includes(d.dispatch) && d.authorization==="not_granted" && d.persisted===false && d.rewardPayment==="not_established"
     : kind === "wallet_execution_recovery" ? strings("operationKey","attemptId","recordedState")&&(d.signature===null||typeof d.signature==="string")&&(d.confirmation===null||validWalletConfirmation(d.confirmation)&&d.confirmation.signature===d.signature)&&d.retryAuthorized===false&&d.liveExecution===false
-    : kind === "attestation_review" ? strings("jobId","reviewId","wallet","feePayer","verifier","messageBase58","expiresAt","scopeDigest","operationKey") && d.feePayer!==d.verifier && d.liveExecution===true && Number.isSafeInteger(d.signatureCount)&&d.signatureCount>=0&&d.signatureCount<=2&&Number.isSafeInteger(d.feeLamports)&&d.feeLamports>=0
+    : kind === "attestation_review" ? strings("jobId","reviewId","wallet","feePayer","verifier","messageBase58","messageBase64","expiresAt","scopeDigest","operationKey") && d.feePayer!==d.verifier && d.priorityMicroLamports===0 && Array.isArray(d.instructions) && d.instructions.length===2 && d.liveExecution===true && Number.isSafeInteger(d.signatureCount)&&d.signatureCount>=0&&d.signatureCount<=2&&Number.isSafeInteger(d.feeLamports)&&d.feeLamports>=0
     : kind === "attestation_signature" ? Number.isSafeInteger(d.signatureCount)&&d.signatureCount>=1&&d.signatureCount<=2
     : kind === "attestation_confirmation" ? strings("signature")&&["confirmed","failed","unknown"].includes(d.state)&&d.retryAuthorized===false
+      && (d.finalizedSlot===undefined || d.state==="confirmed" && Number.isSafeInteger(d.finalizedSlot) && d.finalizedSlot>=0)
+    : kind === "wallet_pair_progress" ? ["awaiting_authority_signature","awaiting_fee_payer_signature","awaiting_fee_payer_authorization","ready_for_guarded_submission"].includes(d.state)
+    : kind === "wallet_pair_status" ? typeof d.authoritySigned==="boolean" && typeof d.payerSigned==="boolean" && typeof d.submitted==="boolean"
+      && (d.broadcastAllowed===undefined || typeof d.broadcastAllowed==="boolean") && (!d.payerSigned || d.authoritySigned) && (!d.submitted || d.payerSigned)
+      && d.review?.kind==="wallet_execution_review" && d.review?.state==="ready_for_review"
+      && ["reviewId","wallet","feePayer","operation","messageBase64","messageBase58","expiresAt"].every(k=>typeof d.review[k]==="string"&&d.review[k].length>0)
+      && ["rentLamports","feeLamports"].every(k=>Number.isSafeInteger(d.review[k])&&d.review[k]>=0)
+      && d.review.wallet!==d.review.feePayer && typeof d.review.liveExecution==="boolean"
+      && d.review.priorityMicroLamports===0 && Array.isArray(d.review.instructions)
+    : kind === "wallet_pair_final_review" ? strings("signature","messageSha256","blockhash","expiresAt","scopeDigest","operationKey")
+      && d.priorityMicroLamports===0 && ["lastValidBlockHeight","feeLamports","rentLamports"].every(k=>Number.isSafeInteger(d[k])&&d[k]>=0)
     : kind === "wallet_execution_authorization" ? d.liveExecution===true
     : kind === "wallet_execution_submission" ? strings("signature")&&["submitted","unknown"].includes(d.state)&&d.retryAuthorized===false
     : kind === "wallet_execution_revalidation" ? d.liveExecution === false && d.state === "ready_for_review"
@@ -72,7 +90,7 @@ export async function request<T>(path: string, kind: string, body?: object, sign
   return { data: d as T, provenance: value.provenance };
 }
 export function message(error: unknown): string {
-  const code = error instanceof ApiError ? error.code : "wallet_rejected";
+  const code = error instanceof ApiError ? error.code : error instanceof Error ? error.message : "wallet_rejected";
   const labels: Record<string, string> = {
     chain_reader_unavailable: "Chain observation is unavailable. The existing Devnet read configuration must be enabled; execution remains disabled.",
     chain_state_invalid: "The observed accounts are missing, inconsistent or invalid. No lifecycle success was accepted.",
@@ -93,16 +111,35 @@ export function message(error: unknown): string {
     unsupported_signature: "This wallet did not return a raw 64-byte Ed25519 signature. No fallback format was used.",
     invalid_api_response: "The server returned an unsupported response. The sign-in or read could not be confirmed. No action was confirmed.",
     challenge_expired: "The challenge expired. Start sign-in again.",
+    invalid_deadlines: "The prepared draft has expired dates. The operator must refresh the draft before a new review.",
+    signing_approval_expired: "The operator's signing approval expired. Refresh the scoped local approval before signing.",
+    action_not_approved: "The operator's approval does not match the reviewed action, wallets, or cost limits.",
+    application_attempt_not_reopenable: "A prior attempt is recorded. Reconcile its signature and submission state before another review.",
+    previous_message_still_live: "The previous message can still land. Check that attempt before preparing another transaction.",
+    unsigned_simulation_failed: "Devnet rejected the unsigned simulation. Signing is unavailable for this review.",
+    workflow_forbidden: "Sign in as the sponsor named in the prepared draft to request the initial review.",
+    review_expired: "This exact review expired. Inspect its submission status before preparing a fresh review.",
+    expired_blockhash: "The reviewed blockhash expired. Reconcile any recorded submission before preparing a fresh review.",
+    attempt_unavailable: "This review is unavailable for that action or signing role. Refresh the paired review.",
+    review_unavailable: "This review is unavailable or belongs to other wallets.",
+    attempt_consumed: "This approval or submission has already been used. Check the existing attempt.",
+    wallet_signature_layout_mismatch: "The wallet response did not contain the expected single signature for this review.",
+    wallet_invalid_parameters: "Phantom could not accept the prepared transaction. No server submission was requested.",
+    wallet_unavailable: "The connected wallet did not expose the required sign-only method.",
+    unexpected_signature_slots: "Phantom returned signatures for unexpected slots. The server refused the response.",
+    transaction_substitution: "The reviewed transaction message or signatures did not match. The server refused the response.",
+    broadcast_approval_required: "The separate final broadcast approval is still required.",
+    paired_execution_required: "This action requires two separately authorized signing wallets.",
     wallet_rejected: "The wallet request was cancelled or rejected. Stop and review the action state before any new attempt.",
   };
   if (error instanceof ApiError && error.status === 404) return "Record unavailable. It may not exist or this wallet may not have access.";
-  return labels[code] ?? "This operation is unavailable. Please try again later.";
+  return labels[code] ?? (error instanceof ApiError ? "This operation is unavailable. Check the action state before trying again." : labels.wallet_rejected!);
 }
 export const base64 = (bytes: Uint8Array) => btoa(Array.from(bytes, b => String.fromCharCode(b)).join(""));
 export interface Phantom {
   isPhantom: boolean;
   publicKey: { toBase58(): string } | null;
-  connect(): Promise<{ publicKey: { toBase58(): string } }>;
+  connect(options?: { onlyIfTrusted: true }): Promise<{ publicKey: { toBase58(): string } }>;
   disconnect(): Promise<void>;
   signMessage(bytes: Uint8Array, display: "utf8"): Promise<{ signature: Uint8Array; publicKey: { toBase58(): string } }>;
   on(event: "disconnect" | "accountChanged", listener: () => void): void;
@@ -126,7 +163,7 @@ export async function authenticate(p: Phantom, current: () => boolean, beforeVer
   if (!Number.isFinite(expiry) || expiry <= Date.now()) throw new ApiError("challenge_expired");
   const issued = Date.parse(challenge.issuedAt);
   // Validate the fixed read-only context, but sign the original bytes without rebuilding them.
-  const expected = `${location.host} wants you to sign in with your Solana account:\n${wallet}\n\nSign in to ProofOfWork for read-only application access. No transaction or payment is authorized.\n\nURI: ${location.origin}\nVersion: 1\nChain ID: solana:devnet\nNonce: ${challenge.challengeId}\nIssued At: ${challenge.issuedAt}\nExpiration Time: ${challenge.expiresAt}\nRequest ID: ${challenge.challengeId}`;
+  const expected = `${location.host} wants you to sign in with your Solana account:\n${wallet}\n\nSign in to ProofOfWork for application access. No transaction or payment is authorized.\n\nURI: ${location.origin}\nVersion: 1\nChain ID: solana:devnet\nNonce: ${challenge.challengeId}\nIssued At: ${challenge.issuedAt}\nExpiration Time: ${challenge.expiresAt}\nRequest ID: ${challenge.challengeId}`;
   if (!Number.isFinite(issued) || expiry - issued !== 120_000 || challenge.message !== expected) throw new ApiError("invalid_api_response");
   // Only the exact returned UTF-8 message is signed. No signIn reconstruction, OCMS or transaction fallback.
   const bytes = new TextEncoder().encode(challenge.message), encoded = base64(bytes);

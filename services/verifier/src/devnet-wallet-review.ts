@@ -1,14 +1,15 @@
-import {ControlledActions,scopeDigest,type ApprovedScope,type ApprovalSnapshot,type AttemptContext} from "./controlled-actions.js";
+import { combineWalletSignatures, verifyWalletWire } from "./signed-wallet-wire.js";
+import {ControlledActions,scopeDigest,type ApprovedScope,type ApprovalSnapshot,type AttemptContext,type PairedBroadcastApproval} from "./controlled-actions.js";
 import {prepareReviewedSettlement,settlementPostconditions,type SettlementReviewPlan,type SettlementReceipt} from "./wallet-settlement.js";
 /** Read-only Devnet wallet review. No signer, sender, custody, state mutation or live enable switch. */
 import { createHash, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
-import { PublicKey, Transaction, TransactionInstruction, SystemProgram } from "@solana/web3.js";
+import { ComputeBudgetProgram, Message, PublicKey, Transaction, VersionedTransaction, TransactionInstruction, SystemProgram } from "@solana/web3.js";
 import { decodeInternship, decodeMilestone, decodeSubmission } from "@proofwork/lifecycle";
 import { PROGRAM_ID, DEMO_MINT, DEMO_DECIMALS, TOKEN_PROGRAM_ID, SETTLEMENT_DEVNET_RPC, SETTLEMENT_DEVNET_GENESIS,
   deriveInternship,deriveMilestone,deriveSponsorAta, deriveVault, deriveVaultAuthority, deriveSubmission } from "@proofwork/finance-client";
 import { jsonResponse } from "./http.js";
-import { prepareWorkflow, type WorkflowPreparation } from "./workflow-preparation.js";
+import { describeInstruction, prepareWorkflow, type WorkflowPreparation } from "./workflow-preparation.js";
 import { WalletAuthError } from "./wallet-sessions.js";
 import { transactionId as base58 } from "./devnet-execution.js";
 export const UPGRADEABLE_LOADER = "BPFLoaderUpgradeab1e11111111111111111111111";
@@ -95,7 +96,7 @@ export interface DeploymentObservation {
 export class ReadOnlyWalletRpc {
   constructor(private readonly request: typeof fetch = fetch) {}
   async call(method: string, params: unknown[] = [], signal?: AbortSignal): Promise<any> {
-    check(["getGenesisHash","getMultipleAccounts","getLatestBlockhash","getBlockHeight","getBlockTime","isBlockhashValid","getFeeForMessage","getMinimumBalanceForRentExemption","getSignatureStatuses","getTransaction"].includes(method), "rpc_method_disabled");
+    check(["getGenesisHash","getMultipleAccounts","getLatestBlockhash","getBlockHeight","getBlockTime","isBlockhashValid","getFeeForMessage","getMinimumBalanceForRentExemption","getSignatureStatuses","getTransaction","simulateTransaction"].includes(method), "rpc_method_disabled");
     try {
       const response = await this.request(SETTLEMENT_DEVNET_RPC, { method:"POST",redirect:"error",signal:signal ?? AbortSignal.timeout(10000),
         headers:{"content-type":"application/json"},body:JSON.stringify({jsonrpc:"2.0",id:method,method,params}) });
@@ -103,8 +104,8 @@ export class ReadOnlyWalletRpc {
       check(v?.jsonrpc==="2.0" && v.id===method && !Object.hasOwn(v,"error") && Object.hasOwn(v,"result"),"invalid_rpc_response");return v.result;
     } catch(e) { if(e instanceof WalletAuthError) throw e; throw new WalletAuthError("rpc_unavailable",503); }
   }
-  async accounts(addresses:string[], minimum=0, signal?:AbortSignal):Promise<{slot:number;values:any[]}> {
-    const r=await this.call("getMultipleAccounts",[addresses,{encoding:"base64",commitment:"confirmed",minContextSlot:minimum}],signal);
+  async accounts(addresses:string[], minimum=0, signal?:AbortSignal, commitment: "confirmed" | "finalized" = "confirmed"):Promise<{slot:number;values:any[]}> {
+    const r=await this.call("getMultipleAccounts",[addresses,{encoding:"base64",commitment,minContextSlot:minimum}],signal);
     const slot=integer(r?.context?.slot);check(slot>=minimum && Array.isArray(r.value) && r.value.length===addresses.length,"invalid_rpc_response");return {slot,values:r.value};
   }
 }
@@ -156,13 +157,18 @@ export async function observeDeployment(rpc:ReadOnlyWalletRpc,artifact?:Approved
 }
 export interface WalletReview {
   kind:"wallet_execution_review"; state:"blocked"|"ready_for_review"; liveExecution:boolean; operation:WalletOperation;
+  feePayer?:string;
+  unsignedSimulation?:"passed";
   operationKey?:string; scopeDigest?:string;
+  instructions?: ReturnType<typeof describeInstruction>[];
+  rewardMovementRaw?: string;
+  priorityMicroLamports?: 0;
   wallet:string; reviewId:string|null; messageBase64:string|null; messageBase58:string|null; lastValidBlockHeight:number|null;
   blockhash:string|null; observedSlot:number|null; expiresAt:string|null; feeLamports:number|null; rentLamports:number|null;
   deployment:DeploymentObservation|null; blockers:string[]; rewardPayment:"not_established"; provenance:"unverified_devnet_rpc";
 }
 interface Context { view:WalletReview; plan:WorkflowPreparation; message:Buffer; deadline:number; created:number }
-export interface WalletConfirmation {kind:"wallet_execution_confirmation";state:"confirmed"|"failed"|"unknown";signature:string;explorerUrl:string|null;rewardPayment:"not_established"|"exact_reward_confirmed";settlement?:SettlementReceipt;retryAuthorized:false;provenance:"unverified_devnet_rpc"}
+export interface WalletConfirmation {kind:"wallet_execution_confirmation";state:"confirmed"|"failed"|"unknown";signature:string;explorerUrl:string|null;finalizedSlot?:number;rewardPayment:"not_established"|"exact_reward_confirmed";settlement?:SettlementReceipt;retryAuthorized:false;provenance:"unverified_devnet_rpc"}
 export class WalletExecutionReviewer {
   readonly #confirmations=new Map<string,WalletConfirmation>();
   readonly #tickets=new Map<string,Context>();
@@ -176,24 +182,27 @@ export class WalletExecutionReviewer {
       const latest=await this.rpc.call("getLatestBlockhash",[{commitment:"confirmed",minContextSlot:prepared.slot}]);check(integer(latest?.context?.slot)>=prepared.slot,"stale_rpc_context");
       const blockhash=new PublicKey(latest.value.blockhash).toBase58(),deadline=integer(latest.value.lastValidBlockHeight);check(blockhash===latest.value.blockhash&&blockhash!==PublicKey.default.toBase58(),"invalid_blockhash");
       check(integer(await this.rpc.call("getBlockHeight",[{commitment:"confirmed"}]))<deadline&&contextual(await this.rpc.call("isBlockhashValid",[blockhash,{commitment:"confirmed",minContextSlot:prepared.slot}]),prepared.slot)===true,"expired_blockhash");
-      prepared.transaction.recentBlockhash=blockhash;const message=prepared.transaction.serializeMessage(),compiled=prepared.transaction.compileMessage();
-      check(compiled.header.numRequiredSignatures===1&&compiled.accountKeys[0]!.toBase58()===wallet,"incorrect_required_signer");
+      prepared.transaction.recentBlockhash=blockhash;const message=this.compile(prepared.transaction,view);
+      if(view.feePayer)check(prepared.sponsor===wallet,"incorrect_required_signer");
       const fee=integer(contextual(await this.rpc.call("getFeeForMessage",[message.toString("base64"),{commitment:"confirmed",minContextSlot:prepared.slot}]),prepared.slot));
-      check(prepared.rent<=BigInt(Number.MAX_SAFE_INTEGER)&&prepared.balance>=prepared.rent+BigInt(fee),"insufficient_lamports");
-      const id=randomUUID(),created=this.now();Object.assign(view,{state:"ready_for_review",reviewId:id,messageBase64:message.toString("base64"),messageBase58:base58(message),blockhash,lastValidBlockHeight:deadline,observedSlot:prepared.slot,expiresAt:new Date(created+20000).toISOString(),feeLamports:fee,rentLamports:Number(prepared.rent),blockers:["live_execution_disabled"]});
+      check(prepared.rent<=BigInt(Number.MAX_SAFE_INTEGER),"invalid_rent");
+      await this.checkBalances(view,prepared.balance,prepared.rent,fee,prepared.slot);
+      await this.simulatePair(view,message,prepared.slot);
+      const id=randomUUID(),created=this.now();Object.assign(view,{state:"ready_for_review",reviewId:id,messageBase64:message.toString("base64"),messageBase58:base58(message),blockhash,lastValidBlockHeight:deadline,observedSlot:prepared.slot,expiresAt:new Date(created+this.reviewDuration(view)).toISOString(),feeLamports:fee,rentLamports:Number(prepared.rent),priorityMicroLamports:0,instructions:prepared.transaction.instructions.map(describeInstruction),rewardMovementRaw:prepared.reward.toString(),blockers:["live_execution_disabled"]});
       await this.eligibility(view,{scope:prepared.scope,student:prepared.student,reward:prepared.reward.toString()},prepared.milestone);
       this.#settlements.set(id,{view:structuredClone(view),prepared,message,created,deadline});
     }catch(e){view.blockers=[e instanceof WalletAuthError?e.code:"settlement_validation_failed"];}
     return view;
   }
   private async revalidateSettlement(id:string,wallet:string,approval?:ApprovalSnapshot):Promise<void>{
-    const c=this.settlement(id,wallet);check(this.now()-c.created<20000,"review_expired");const deployment=await this.deployment(undefined,approval);check(deployment.blockers.length===0,"deployment_changed");
+    const c=this.settlement(id,wallet);check(this.now()-c.created<this.reviewDuration(c.view),"review_expired");const deployment=await this.deployment(undefined,approval);check(deployment.blockers.length===0,"deployment_changed");
     const p=await prepareReviewedSettlement(this.rpc,c.prepared.scope,wallet,Math.max(deployment.slot,c.view.observedSlot!),c.prepared.seed);p.transaction.recentBlockhash=c.view.blockhash!;
-    check(p.transaction.serializeMessage().equals(c.message)&&p.rent===c.prepared.rent&&scopeDigest({scope:p.scope,student:p.student,reward:p.reward.toString()})===c.view.scopeDigest,"transaction_changed");
+    check(this.compile(p.transaction,c.view).equals(c.message)&&p.rent===c.prepared.rent&&scopeDigest({scope:p.scope,student:p.student,reward:p.reward.toString()})===c.view.scopeDigest,"transaction_changed");
     const fee=integer(contextual(await this.rpc.call("getFeeForMessage",[c.view.messageBase64,{commitment:"confirmed",minContextSlot:p.slot}]),p.slot));
-    check(fee===c.view.feeLamports&&p.balance>=p.rent+BigInt(fee),"fee_or_balance_changed");
+    check(fee===c.view.feeLamports,"fee_changed");
+    await this.checkBalances(c.view,p.balance,p.rent,fee,p.slot);
     check(integer(await this.rpc.call("getBlockHeight",[{commitment:"confirmed"}]))<c.deadline&&contextual(await this.rpc.call("isBlockhashValid",[c.view.blockhash,{commitment:"confirmed",minContextSlot:p.slot}]),p.slot)===true,"expired_blockhash");
-    check(this.now()-c.created>=0&&this.now()-c.created<20000,"review_expired");c.prepared=p;
+    check(this.now()-c.created>=0&&this.now()-c.created<this.reviewDuration(c.view),"review_expired");c.prepared=p;
   }
   private async confirmSettlement(id:string,wallet:string,wireBase64:string):Promise<WalletConfirmation>{
     const c=this.settlement(id,wallet),signed=this.validateSigned(id,wallet,wireBase64);
@@ -201,26 +210,153 @@ export class WalletExecutionReviewer {
     try{
       check(await this.rpc.call("getGenesisHash")===SETTLEMENT_DEVNET_GENESIS,"wrong_cluster");
       const statuses=await this.rpc.call("getSignatureStatuses",[[signed.signature],{searchTransactionHistory:true}]);check(Array.isArray(statuses?.value)&&statuses.value.length===1,"invalid_rpc_response");const status=statuses.value[0];
-      if(!status||!["confirmed","finalized"].includes(status.confirmationStatus))return out;
+      if(!status||status.confirmationStatus!=="finalized")return out;
       check(Object.hasOwn(status,"err"),"invalid_rpc_response");const slot=integer(status.slot);check(integer(statuses.context?.slot)>=slot&&slot>=c.view.observedSlot!,"invalid_rpc_response");
       check(validTransactionError(status.err),"invalid_rpc_response");if(status.err!==null){out.state="failed";return out;}
-      const transaction=await this.rpc.call("getTransaction",[signed.signature,{encoding:"base64",commitment:"confirmed",maxSupportedTransactionVersion:0}]);
+      const transaction=await this.rpc.call("getTransaction",[signed.signature,{encoding:"base64",commitment:"finalized",maxSupportedTransactionVersion:0}]);
       check(transaction?.meta?.err===null&&integer(transaction.slot)===slot&&Array.isArray(transaction.transaction)&&transaction.transaction[1]==="base64"&&transaction.transaction[0]===wireBase64,"transaction_not_correlated");
-      const receipt=await settlementPostconditions(this.rpc,c.prepared,wallet,Transaction.from(signed.wire),transaction.meta,slot,c.view.feeLamports!);
-      Object.assign(out,{state:"confirmed",rewardPayment:"exact_reward_confirmed",settlement:receipt,explorerUrl:"https://explorer.solana.com/tx/"+signed.signature+"?cluster=devnet"});
+      const receipt=await settlementPostconditions(this.rpc,c.prepared,wallet,signed.keys,transaction.meta,slot,c.view.feeLamports!,c.view.feePayer);
+      Object.assign(out,{state:"confirmed",finalizedSlot:slot,rewardPayment:"exact_reward_confirmed",settlement:receipt,explorerUrl:"https://explorer.solana.com/tx/"+signed.signature+"?cluster=devnet"});
     }catch{/* Incomplete, stale or uncertain evidence remains Unknown. No resend permission. */}
     return out;
   }
-  constructor(readonly rpc=new ReadOnlyWalletRpc(),private readonly artifact:()=>Promise<ApprovedArtifact|undefined>=async()=>{try{return await reviewedArtifact();}catch{return undefined;}},private readonly now=()=>Date.now(),readonly actions?:ControlledActions){}
-  private async deployment(signal=AbortSignal.timeout(10000),expected?:ApprovalSnapshot){let approval:Pick<ApprovalSnapshot,"upgradeAuthority"|"artifactSha256">|undefined=expected;if(!expected)try{approval=await this.actions?.configuration();}catch{}const out=await observeDeployment(this.rpc,await this.artifact(),signal,approval?.upgradeAuthority);if(approval&&out.approvedArtifactSha256!==approval.artifactSha256)out.blockers.push("approval_artifact_mismatch");return out;}
-  private scope(id:string,wallet:string):ApprovedScope{const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);return {operationKey:c.view.operationKey!,scopeDigest:c.view.scopeDigest!,wallet,additionalSigner:null,fee:c.view.feeLamports!,rent:c.view.rentLamports!};}
-  private async eligibility(view:WalletReview,binding:unknown,account:string){view.operationKey=view.operation+":"+account;view.scopeDigest=scopeDigest(binding);view.liveExecution=!!this.actions&&await this.actions.eligible({operationKey:view.operationKey,scopeDigest:view.scopeDigest,wallet:view.wallet,additionalSigner:null,fee:view.feeLamports!,rent:view.rentLamports!});view.blockers=view.liveExecution?[]:["live_execution_disabled"];}
-  private active(c:{created:number},assertActive:()=>void){
-    assertActive();check(this.now()-c.created>=0&&this.now()-c.created<20000,"review_expired");
+  constructor(readonly rpc=new ReadOnlyWalletRpc(),private readonly artifact:()=>Promise<ApprovedArtifact|undefined>=async()=>{try{return await reviewedArtifact();}catch{return undefined;}},private readonly now=()=>Date.now(),readonly actions?:ControlledActions,private readonly readOnlyAuthority?:string,private readonly browserFeePayer?:string,private readonly requirePair=false,private readonly broadcastApproval?:PairedBroadcastApproval,private readonly preparedPair?:()=>Promise<unknown>){}
+  private payer(wallet:string) {
+    if(!this.browserFeePayer)return wallet;
+    const key=new PublicKey(this.browserFeePayer);
+    check(key.toBase58()===this.browserFeePayer&&!key.equals(PublicKey.default)
+      &&PublicKey.isOnCurve(key.toBytes())&&this.browserFeePayer!==wallet,"invalid_browser_fee_payer");
+    return this.browserFeePayer;
+  }
+  private signers(view:WalletReview) { return view.feePayer ? [view.feePayer,view.wallet] : [view.wallet]; }
+  private reviewDuration(view:WalletReview) { return view.feePayer ? 110000 : 20000; }
+  private compile(tx:Transaction,view:WalletReview) {
+    const payer=this.payer(view.wallet);
+    if(payer!==view.wallet){
+      check(!tx.instructions.some(ix=>ix.programId.toBase58()===payer||ix.keys.some(key=>key.pubkey.toBase58()===payer)),"fee_payer_account_alias");
+      view.feePayer=payer;
+    }
+    tx.feePayer=new PublicKey(payer);
+    const compiled=tx.compileMessage(), signers=this.signers(view);
+    check(compiled.header.numRequiredSignatures===signers.length
+      &&signers.every((key,i)=>compiled.accountKeys[i]?.toBase58()===key),"incorrect_required_signer");
+    return compiled.serialize();
+  }
+  private async checkBalances(view:WalletReview, balance:bigint,rent:bigint,fee:number,slot:number,signal?:AbortSignal){
+    check(balance>=rent+(view.feePayer?0n:BigInt(fee)),"insufficient_lamports");
+    if(!view.feePayer)return;
+    const {values:[account]}=await this.rpc.accounts([view.feePayer],slot,signal);
+    check(account?.owner===SystemProgram.programId.toBase58()&&account.executable===false
+      &&data(account,0).length===0&&integer(account.lamports)>=fee,"invalid_or_underfunded_fee_payer");
+  }
+  private async simulatePair(view:WalletReview,message:Buffer,slot:number,signal?:AbortSignal){
+    if(!view.feePayer)return;
+    const wire=new VersionedTransaction(Message.from(message)).serialize();
+    const result=contextual(await this.rpc.call("simulateTransaction",[Buffer.from(wire).toString("base64"),{
+      encoding:"base64",sigVerify:false,replaceRecentBlockhash:false,commitment:"confirmed",minContextSlot:slot
+    }],signal),slot);
+    check(result?.err===null,"unsigned_simulation_failed");
+    view.unsignedSimulation="passed";
+  }
+  private async deployment(signal=AbortSignal.timeout(10000),expected?:ApprovalSnapshot){let approval:Pick<ApprovalSnapshot,"upgradeAuthority"|"artifactSha256">|undefined=expected;if(!expected)try{approval=await this.actions?.configuration();}catch{}const out=await observeDeployment(this.rpc,await this.artifact(),signal,approval ? approval.upgradeAuthority : !this.actions ? this.readOnlyAuthority : undefined);if(approval&&out.approvedArtifactSha256!==approval.artifactSha256)out.blockers.push("approval_artifact_mismatch");return out;}
+  readonly #pairs=new Map<string,{signatures:Map<string,Buffer>;pending:boolean;payerAuthorized:boolean;expected:ApprovalSnapshot}>();
+  async reviewPreparedPair(wallet:string){
+    check(this.preparedPair&&this.actions&&this.browserFeePayer,"review_unavailable");
+    const review=await this.review(await this.preparedPair(),wallet);
+    check(review.state==="ready_for_review"&&review.reviewId,review.blockers[0]??"review_unavailable");
+    if(!review.liveExecution)await this.actions.requireEligible(this.scope(review.reviewId,wallet));
+    check(review.liveExecution&&review.feePayer===this.browserFeePayer,"action_not_approved");
+    return review;
+  }
+  async pair(action:string,id:string,wallet:string,wireBase64:string|undefined,assertActive=()=>{}){
+    const existing=this.#tickets.get(id)??this.#settlements.get(id);
+    check(existing?.view.feePayer&&(wallet===existing.view.wallet||wallet===existing.view.feePayer),"review_unavailable");
+    const authority=existing.view.wallet,payer=existing.view.feePayer;
+    const c=this.#settlements.has(id)?this.settlement(id,authority):this.context(id,authority);
+    const signers=[payer,authority],scope=this.scope(id,authority),entry=this.#pairs.get(id),actions=this.actions;
+    if(action==="pair-status"){
+      const record=entry?.signatures.size===2?actions?.lookup(scope.operationKey,authority):undefined;
+      const broadcastAllowed=record?.id===id&&record.state==="signed"&&!!record.signature&&
+        await this.broadcastApproval?.(scope,hash(c.message),record.signature).then(()=>true,()=>false)===true;
+      return {kind:"wallet_pair_status" as const,review:structuredClone(c.view),authoritySigned:entry?.signatures.has(authority)??false,
+        payerSigned:entry?.signatures.has(payer)??false,submitted:record?.id===id&&record.sendReserved,broadcastAllowed};
+    }
+    check(actions&&c.view.liveExecution,"live_execution_disabled");
+    if(action==="pair-confirm"){
+      const record=actions.lookup(scope.operationKey,authority);
+      check(record.id===id&&record.sendReserved&&entry?.signatures.size===2,"attempt_unavailable");
+      const wire=combineWalletSignatures(c.message,signers,entry.signatures);
+      const confirmation=await this.confirm(id,authority,wire.toString("base64"));
+      actions.recordConfirmation(id,confirmation.signature,confirmation.state);
+      return confirmation;
+    }
+    this.active(c,assertActive);
+    if(action==="pair-authorize"&&wallet===authority){
+      check(!entry,"attempt_consumed");
+      const expected=await actions.approval(scope);
+      await this.revalidate(id,authority,expected);
+      await actions.reserve(id,scope,c.message,()=>this.active(c,assertActive),{
+        expected,context:{blockhash:c.view.blockhash!,lastValidBlockHeight:c.deadline},expire:lease=>requireExpiredLease(this.rpc,lease),
+      });
+      this.#pairs.set(id,{signatures:new Map(),pending:false,payerAuthorized:false,expected});
+      return {kind:"wallet_pair_progress" as const,state:"awaiting_authority_signature"};
+    }
+    check(entry&&!entry.pending,"attempt_unavailable");
+    const record=await actions.current(id,scope,c.message,entry.expected);
+    this.active(c,assertActive);
+    check(!entry.pending&&!record.sendReserved,"attempt_consumed");
+    if(action==="pair-authorize"){
+      check(wallet===payer&&entry.signatures.has(authority)&&!entry.signatures.has(payer),"attempt_unavailable");
+      await this.revalidate(id,authority,entry.expected);
+      await actions.current(id,scope,c.message,entry.expected);
+      this.active(c,assertActive);
+      check(!entry.payerAuthorized&&!entry.signatures.has(payer),"attempt_consumed");
+      entry.payerAuthorized=true;
+      return {kind:"wallet_pair_progress" as const,state:"awaiting_fee_payer_signature"};
+    }
+    if(action==="pair-validate"){
+      check(!entry.signatures.has(wallet)&&(wallet===authority||entry.payerAuthorized&&entry.signatures.has(authority)),"attempt_consumed");
+      const {signatures}=verifyWalletWire(wireBase64!,c.message,signers,true);
+      const index=signers.indexOf(wallet),signature=signatures[index];
+      check(signature&&!signatures[1-index],"unexpected_signature_slots");
+      if(wallet===authority){
+        entry.signatures.set(authority,signature);
+        return {kind:"wallet_pair_progress" as const,state:"awaiting_fee_payer_authorization"};
+      }
+      entry.pending=true;
+      try{
+        const both=new Map(entry.signatures).set(payer,signature);
+        const wire=combineWalletSignatures(c.message,signers,both);
+        await actions.signed(id,scope,c.message,base58(wire.subarray(1,65)),entry.expected,()=>this.active(c,assertActive));
+        entry.signatures.set(payer,signature);
+        return {kind:"wallet_pair_progress" as const,state:"ready_for_guarded_submission"};
+      }finally{entry.pending=false;}
+    }
+    check(["pair-final-review","pair-broadcast"].includes(action)&&entry.signatures.size===2,"attempt_unavailable");
+    if(action==="pair-broadcast")check(wallet===payer&&this.broadcastApproval,"broadcast_approval_required");
+    const wire=combineWalletSignatures(c.message,signers,entry.signatures);
+    await this.revalidate(id,authority,entry.expected);
+    await this.simulatePair(structuredClone(c.view),c.message,c.view.observedSlot!);
+    const signature=base58(wire.subarray(1,65)),messageSha256=hash(c.message);
+    check(record.signature===signature,"transaction_substitution");
+    if(action==="pair-final-review"){
+      await actions.current(id,scope,c.message,entry.expected);
+      this.active(c,assertActive);
+      return {kind:"wallet_pair_final_review" as const,signature,messageSha256,blockhash:c.view.blockhash,
+        lastValidBlockHeight:c.deadline,expiresAt:c.view.expiresAt,feeLamports:scope.fee,rentLamports:scope.rent,
+        priorityMicroLamports:0 as const,scopeDigest:scope.scopeDigest,operationKey:scope.operationKey};
+    }
+    await this.broadcastApproval!(scope,messageSha256,signature);
+    return actions.send(id,scope,c.message,wire,signature,()=>this.active(c,assertActive),entry.expected);
+  }
+  private scope(id:string,wallet:string):ApprovedScope{const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);return {operationKey:c.view.operationKey!,scopeDigest:c.view.scopeDigest!,wallet,additionalSigner:c.view.feePayer??null,fee:c.view.feeLamports!,rent:c.view.rentLamports!};}
+  private async eligibility(view:WalletReview,binding:unknown,account:string){view.operationKey=view.operation+":"+account;view.scopeDigest=scopeDigest(binding);view.liveExecution=!!this.actions&&(!this.requirePair||!!view.feePayer)&&await this.actions.eligible({operationKey:view.operationKey,scopeDigest:view.scopeDigest,wallet:view.wallet,additionalSigner:view.feePayer??null,fee:view.feeLamports!,rent:view.rentLamports!});view.blockers=view.liveExecution?[]:["live_execution_disabled"];}
+  private active(c:{created:number;view:WalletReview},assertActive:()=>void){
+    assertActive();check(this.now()-c.created>=0&&this.now()-c.created<this.reviewDuration(c.view),"review_expired");
   }
   async authorize(id:string,wallet:string,assertActive=()=>{}){
     check(this.actions,"live_execution_disabled");
-    const scope=this.scope(id,wallet),expected=await this.actions.approval(scope);
+    const scope=this.scope(id,wallet);check(!this.requirePair&&!scope.additionalSigner,"paired_execution_required");const expected=await this.actions.approval(scope);
     await this.revalidate(id,wallet,expected);
     const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);
     await this.actions.reserve(id,scope,c.message,()=>this.active(c,assertActive),{
@@ -231,6 +367,7 @@ export class WalletExecutionReviewer {
   async acceptSignature(id:string,wallet:string,wireBase64:string,assertActive=()=>{}){
     const signed=this.validateSigned(id,wallet,wireBase64);
     const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);
+    check(!c.view.feePayer,"paired_execution_required");
     if(this.actions && c.view.liveExecution){
       await this.actions.signed(id,this.scope(id,wallet),c.message,signed.signature,undefined,()=>this.active(c,assertActive));
     }
@@ -238,19 +375,19 @@ export class WalletExecutionReviewer {
   }
   async submission(id:string,wallet:string,wireBase64:string,assertActive=()=>{}){
     check(this.actions,"live_execution_disabled");
-    const scope=this.scope(id,wallet),expected=await this.actions.approval(scope);
+    const scope=this.scope(id,wallet);check(!this.requirePair&&!scope.additionalSigner,"paired_execution_required");const expected=await this.actions.approval(scope);
     await this.revalidate(id,wallet,expected);
     const signed=this.validateSigned(id,wallet,wireBase64),c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);
     return this.actions.send(id,scope,c.message,signed.wire,signed.signature,()=>this.active(c,assertActive),expected);
   }
   private context(id:string,wallet:string):Context {const c=this.#tickets.get(id);check(c && c.view.wallet===wallet && this.now()-c.created>=0 && this.now()-c.created<600000,"review_unavailable");return c;}
-  private prune(){for(const [id,c]of this.#tickets)if(this.now()-c.created<0 || this.now()-c.created>=600000)this.#tickets.delete(id);for(const [id,c]of this.#settlements)if(this.now()-c.created<0||this.now()-c.created>=600000)this.#settlements.delete(id);check(this.#tickets.size+this.#settlements.size<64,"review_capacity");}
+  private prune(){for(const [id,c]of this.#tickets)if(this.now()-c.created<0 || this.now()-c.created>=600000)this.#tickets.delete(id);for(const [id,c]of this.#settlements)if(this.now()-c.created<0||this.now()-c.created>=600000)this.#settlements.delete(id);for(const id of this.#pairs.keys())if(!this.#tickets.has(id)&&!this.#settlements.has(id))this.#pairs.delete(id);for(const id of this.#confirmations.keys())if(!this.#tickets.has(id)&&!this.#settlements.has(id))this.#confirmations.delete(id);check(this.#tickets.size+this.#settlements.size<64,"review_capacity");}
   private token(a:any,authority:string):bigint {check(a && a.executable===false && a.owner===TOKEN_PROGRAM_ID,"invalid_token_account");const b=data(a,165);
     check(new PublicKey(b.subarray(0,32)).toBase58()===DEMO_MINT && new PublicKey(b.subarray(32,64)).toBase58()===authority && b[108]===1
       && b.readUInt32LE(109)===0 && b.readUInt32LE(72)===0 && b.readUInt32LE(129)===0,"invalid_token_account");return b.readBigUInt64LE(64);}
   private async snapshot(plan:WorkflowPreparation,op:WalletOperation,wallet:string,minimum:number,post=false,signal?:AbortSignal){
     const t=plan.terms,addresses=[plan.internship,plan.milestone,deriveSubmission(plan.milestone)[0].toBase58(),deriveVault(plan.milestone)[0].toBase58(),deriveSponsorAta(t.sponsor).toBase58(),wallet];
-    const {slot,values:a}=await this.rpc.accounts(addresses,minimum,signal);const time=await this.rpc.call("getBlockTime",[slot],signal);
+    const {slot,values:a}=await this.rpc.accounts(addresses,minimum,signal,post?"finalized":"confirmed");const time=await this.rpc.call("getBlockTime",[slot],signal);
     check(Number.isSafeInteger(time) && time>0,"chain_clock_unavailable");
     const payer=a[5];check(payer && payer.executable===false && payer.owner===SystemProgram.programId.toBase58() && data(payer,0).length===0,"invalid_payer");const balance=integer(payer.lamports);
     if(op==="create_internship" && !post){check(emptyAccount(a[0]),"duplicate_internship");return {slot,balance,token:null};}
@@ -285,15 +422,16 @@ export class WalletExecutionReviewer {
       check(integer(latest?.context?.slot)>=before.slot,"stale_rpc_context");const blockhash=new PublicKey(latest.value.blockhash).toBase58();check(blockhash===latest.value.blockhash && blockhash!==PublicKey.default.toBase58(),"invalid_blockhash");
       const deadline=integer(latest.value.lastValidBlockHeight),height=integer(await this.rpc.call("getBlockHeight",[{commitment:"confirmed",minContextSlot:latest.context.slot}],signal));
       check(height<deadline && contextual(await this.rpc.call("isBlockhashValid",[blockhash,{commitment:"confirmed",minContextSlot:latest.context.slot}],signal),latest.context.slot)===true,"expired_blockhash");
-      const tx=new Transaction({feePayer:new PublicKey(wallet),recentBlockhash:blockhash});
+      const tx=new Transaction({feePayer:new PublicKey(wallet),recentBlockhash:blockhash}).add(ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}));
       for(const i of step.instructions)tx.add(new TransactionInstruction({programId:new PublicKey(i.programId),keys:i.keys.map(k=>({...k,pubkey:new PublicKey(k.pubkey)})),data:Buffer.from(i.dataBase64,"base64")}));
-      const message=tx.serializeMessage();check(tx.compileMessage().header.numRequiredSignatures===1 && tx.compileMessage().accountKeys[0]!.toBase58()===wallet,"incorrect_required_signer");
+      const message=this.compile(tx,view);
       const fee=integer(contextual(await this.rpc.call("getFeeForMessage",[message.toString("base64"),{commitment:"confirmed",minContextSlot:before.slot}],signal),before.slot));
       const size=op==="create_internship"?49:op==="create_milestone"?276:op==="fund_milestone"?165:op==="submit_milestone"?113:0;
       const rent=size?integer(await this.rpc.call("getMinimumBalanceForRentExemption",[size,{commitment:"confirmed"}],signal)):0;
-      check(BigInt(before.balance)>=BigInt(fee)+BigInt(rent),"insufficient_lamports");
+      await this.checkBalances(view,BigInt(before.balance),BigInt(rent),fee,before.slot,signal);
+      await this.simulatePair(view,message,before.slot,signal);
       const id=randomUUID(),created=this.now();Object.assign(view,{state:"ready_for_review",reviewId:id,messageBase64:message.toString("base64"),messageBase58:base58(message),
-        blockhash,lastValidBlockHeight:deadline,observedSlot:before.slot,expiresAt:new Date(created+20000).toISOString(),feeLamports:fee,rentLamports:rent,blockers:["live_execution_disabled"]});
+        blockhash,lastValidBlockHeight:deadline,observedSlot:before.slot,expiresAt:new Date(created+this.reviewDuration(view)).toISOString(),feeLamports:fee,rentLamports:rent,priorityMicroLamports:0,instructions:tx.instructions.map(describeInstruction),...(op==="fund_milestone"?{rewardMovementRaw:plan.terms.rewardAmountRaw}:{}),blockers:["live_execution_disabled"]});
       await this.eligibility(view,{operation:op,terms:plan.terms,requirementsHash:plan.requirementsHash,evidenceHash:plan.evidenceHash},op==="create_internship"?plan.internship:plan.milestone);
       this.#tickets.set(id,{view:structuredClone(view),plan,message,deadline,created});
     } catch(e){view.blockers=[e instanceof WalletAuthError?e.code:"account_validation_failed"];}
@@ -301,22 +439,21 @@ export class WalletExecutionReviewer {
   }
   async revalidate(id:string,wallet:string,approval?:ApprovalSnapshot):Promise<void>{
     if(this.#settlements.has(id))return this.revalidateSettlement(id,wallet,approval);
-    const c=this.context(id,wallet);check(this.now()-c.created>=0 && this.now()-c.created<20000,"review_expired");const signal=AbortSignal.timeout(10000);
+    const c=this.context(id,wallet);check(this.now()-c.created>=0 && this.now()-c.created<this.reviewDuration(c.view),"review_expired");const signal=AbortSignal.timeout(10000);
     const observation=await this.deployment(signal,approval);check(observation.blockers.length===0,"deployment_changed");
     const before=await this.snapshot(c.plan,c.view.operation,wallet,Math.max(c.view.observedSlot!,observation.slot),false,signal);
     const size=c.view.operation==="create_internship"?49:c.view.operation==="create_milestone"?276:c.view.operation==="fund_milestone"?165:c.view.operation==="submit_milestone"?113:0;
     const rent=size?integer(await this.rpc.call("getMinimumBalanceForRentExemption",[size,{commitment:"confirmed"}],signal)):0;
-    check(rent===c.view.rentLamports,"rent_changed");check(BigInt(before.balance)>=BigInt(c.view.feeLamports!)+BigInt(rent),"insufficient_lamports");
+    check(rent===c.view.rentLamports,"rent_changed");await this.checkBalances(c.view,BigInt(before.balance),BigInt(rent),c.view.feeLamports!,before.slot,signal);
     check(integer(await this.rpc.call("getBlockHeight",[{commitment:"confirmed"}],signal))<c.deadline
       && contextual(await this.rpc.call("isBlockhashValid",[c.view.blockhash,{commitment:"confirmed",minContextSlot:before.slot}],signal),before.slot)===true,"expired_blockhash");
     check(integer(contextual(await this.rpc.call("getFeeForMessage",[c.view.messageBase64,{commitment:"confirmed",minContextSlot:before.slot}],signal),before.slot))===c.view.feeLamports,"fee_changed");
-    check(this.now()-c.created>=0 && this.now()-c.created<20000,"review_expired");
+    check(this.now()-c.created>=0 && this.now()-c.created<this.reviewDuration(c.view),"review_expired");
   }
-  validateSigned(id:string,wallet:string,wireBase64:string):{signature:string;wire:Buffer}{
-    const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);check(typeof wireBase64==="string" && wireBase64.length<=1700,"invalid_signed_transaction");const wire=Buffer.from(wireBase64,"base64");
-    check(wire.toString("base64")===wireBase64 && wire.length<=1232,"invalid_signed_transaction");const tx=Transaction.from(wire);
-    check(tx.serializeMessage().equals(c.message) && tx.signatures.length===1 && tx.signatures[0]!.publicKey.toBase58()===wallet && tx.verifySignatures() && tx.serialize().equals(wire),"transaction_substitution");
-    return {signature:base58(tx.signatures[0]!.signature!),wire};
+  validateSigned(id:string,wallet:string,wireBase64:string) {
+    const c=this.#settlements.has(id)?this.settlement(id,wallet):this.context(id,wallet);
+    const { wire, keys, signatures } = verifyWalletWire(wireBase64, c.message, this.signers(c.view));
+    return { signature: base58(signatures[0]!), wire, keys };
   }
   async confirm(id:string,wallet:string,wireBase64:string):Promise<WalletConfirmation>{const signed=this.validateSigned(id,wallet,wireBase64),known=this.#confirmations.get(id);if(known&&this.actions){check(known.signature===signed.signature,"transaction_substitution");return structuredClone(known);}const out=await this.observeConfirmation(id,wallet,wireBase64);if(this.actions&&out.state!=="unknown")this.#confirmations.set(id,structuredClone(out));return out;}
   private async observeConfirmation(id:string,wallet:string,wireBase64:string):Promise<WalletConfirmation>{
@@ -328,24 +465,30 @@ export class WalletExecutionReviewer {
       const status=await this.rpc.call("getSignatureStatuses",[[signed.signature],{searchTransactionHistory:true}],signal);
       check(Array.isArray(status?.value) && status.value.length===1,"invalid_rpc_response");const s=status.value[0];if(s===null)return out;
       check(s && ["processed","confirmed","finalized"].includes(s.confirmationStatus) && Object.hasOwn(s,"err"),"invalid_rpc_response");
-      if(!["confirmed","finalized"].includes(s.confirmationStatus))return out;
+      if(s.confirmationStatus!=="finalized")return out;
       check(validTransactionError(s.err),"invalid_rpc_response");if(s.err!==null){out.state="failed";return out;}const slot=integer(s.slot);check(integer(status.context?.slot)>=slot && slot>=c.view.observedSlot!,"invalid_rpc_response");
-      const transaction=await this.rpc.call("getTransaction",[signed.signature,{encoding:"base64",commitment:"confirmed",maxSupportedTransactionVersion:0}],signal);
+      const transaction=await this.rpc.call("getTransaction",[signed.signature,{encoding:"base64",commitment:"finalized",maxSupportedTransactionVersion:0}],signal);
       check(transaction?.meta?.err===null && integer(transaction.slot)===slot && Array.isArray(transaction.transaction) && transaction.transaction[1]==="base64"
         && transaction.transaction[0]===wireBase64,"transaction_not_correlated");
+      if(c.view.feePayer){
+        const before=transaction.meta.preBalances,after=transaction.meta.postBalances;
+        check(integer(transaction.meta.fee)===c.view.feeLamports&&Array.isArray(before)&&Array.isArray(after)
+          &&before.length===signed.keys.length&&after.length===signed.keys.length
+          &&integer(before[0])-integer(after[0])===c.view.feeLamports,"fee_postcondition_mismatch");
+      }
       await this.snapshot(c.plan,c.view.operation,wallet,slot,true,signal);
       if(c.view.operation==="fund_milestone"){
-        const keys=Transaction.from(signed.wire).compileMessage().accountKeys;
+        const keys=signed.keys;
         const index=keys.findIndex(k=>k.equals(deriveSponsorAta(c.plan.terms.sponsor)));
         const debit=(rows:unknown)=>fundingTokenAmount(rows,index,c.plan.terms.sponsor);
         check(debit(transaction.meta.preTokenBalances)-debit(transaction.meta.postTokenBalances)===BigInt(c.plan.terms.rewardAmountRaw),"token_postcondition_mismatch");
       }
-      out.state="confirmed";out.explorerUrl="https://explorer.solana.com/tx/"+signed.signature+"?cluster=devnet";
+      out.state="confirmed";out.finalizedSlot=slot;out.explorerUrl="https://explorer.solana.com/tx/"+signed.signature+"?cluster=devnet";
     }catch{/* A submitted signature or an RPC error never proves success and never permits automatic retry. */}
     return out;
   }
   async recover(input:unknown,wallet:string){check(this.actions,"live_execution_disabled");const v=input as any;check(v&&operations.includes(v.operation)&&v.workflow&&typeof v.workflow==="object","invalid_request");const t=v.workflow.terms??v.workflow;check(typeof t.sponsor==="string"&&typeof t.internshipId==="string"&&typeof t.milestoneId==="string"&&/^(0|[1-9][0-9]{0,19})$/.test(t.internshipId)&&/^(0|[1-9][0-9]{0,19})$/.test(t.milestoneId),"invalid_request");const i=BigInt(t.internshipId),m=BigInt(t.milestoneId);check(i<=0xffffffffffffffffn&&m<=0xffffffffffffffffn,"invalid_request");const sponsor=new PublicKey(t.sponsor);check(sponsor.toBase58()===t.sponsor&&!sponsor.equals(PublicKey.default),"invalid_request");const internship=deriveInternship(sponsor,i)[0].toBase58(),milestone=deriveMilestone(internship,m)[0].toBase58(),operationKey=v.operation+":"+(v.operation==="create_internship"?internship:milestone),record=this.actions.lookup(operationKey,wallet);
-    let confirmation:WalletConfirmation|null=null;if(record.sendReserved&&record.signature){try{check(await this.rpc.call("getGenesisHash")===SETTLEMENT_DEVNET_GENESIS,"wrong_cluster");const tx=await this.rpc.call("getTransaction",[record.signature,{encoding:"base64",commitment:"confirmed",maxSupportedTransactionVersion:0}]);check(tx?.transaction?.[1]==="base64","transaction_not_correlated");const signed=this.validateSigned(record.id,wallet,tx.transaction[0]);check(signed.signature===record.signature&&hash(Transaction.from(signed.wire).serializeMessage())===record.messageDigest,"transaction_substitution");confirmation=await this.confirm(record.id,wallet,tx.transaction[0]);this.actions.recordConfirmation(record.id,record.signature,confirmation.state);}catch{}}
+    let confirmation:WalletConfirmation|null=null;if(record.sendReserved&&record.signature){try{check(await this.rpc.call("getGenesisHash")===SETTLEMENT_DEVNET_GENESIS,"wrong_cluster");const tx=await this.rpc.call("getTransaction",[record.signature,{encoding:"base64",commitment:"finalized",maxSupportedTransactionVersion:0}]);check(tx?.transaction?.[1]==="base64","transaction_not_correlated");const signed=this.validateSigned(record.id,wallet,tx.transaction[0]);check(signed.signature===record.signature&&hash(signed.wire.subarray(1+64*signed.wire[0]!))===record.messageDigest,"transaction_substitution");confirmation=await this.confirm(record.id,wallet,tx.transaction[0]);this.actions.recordConfirmation(record.id,record.signature,confirmation.state);}catch{}}
     return {kind:"wallet_execution_recovery" as const,operationKey,attemptId:record.id,signature:record.signature,recordedState:confirmation?.state??record.state,confirmation,retryAuthorized:false as const,liveExecution:false as const};}
   async broadcast():Promise<never>{throw new WalletAuthError("live_execution_disabled",403);}
 }

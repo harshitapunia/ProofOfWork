@@ -16,3 +16,5 @@ export { exact as assertOwnDataFields } from "./common.js";
 export { publicBindings as validateJobBindings } from "./job-model.js";
 
 export type {ApplicationTransaction,ApplicationTransactionState,ApplicationTransactionInput} from "./application-transactions.js";
+
+export type { Listing, ListingTerms } from "./marketplace.js";

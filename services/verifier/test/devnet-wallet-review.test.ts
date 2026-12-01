@@ -17,7 +17,7 @@ import {mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {createHash} from "node:crypto";
-import {Keypair,PublicKey,Transaction,Message,SystemProgram} from "@solana/web3.js";
+import {ComputeBudgetProgram,Keypair,PublicKey,Transaction,Message,SystemProgram,VersionedTransaction} from "@solana/web3.js";
 import {PROGRAM_ID,DEMO_MINT,TOKEN_PROGRAM_ID,SETTLEMENT_DEVNET_GENESIS,deriveSponsorAta,deriveVault,deriveVaultAuthority} from "@proofwork/finance-client";
 import {walletLedgerFixture} from "./wallet-ledger-helpers.js";
 import {manifest} from "./helpers.js";
@@ -59,7 +59,13 @@ function fixture(t:TestContext,op:WalletOperation="create_internship"){
 }
 for(const op of ["create_internship","create_milestone","fund_milestone","assign_student","submit_milestone"] as const)test("fresh validated single-wallet instruction review: "+op,async t=>{
  const f=fixture(t,op),r=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58());assert.equal(r.state,"ready_for_review");assert.equal(r.liveExecution,false);assert.deepEqual(r.blockers,["live_execution_disabled"]);
- const m=Message.from(Buffer.from(r.messageBase64!,"base64"));assert.equal(m.instructions.length,1);assert.equal(m.header.numRequiredSignatures,1);assert.equal(m.accountKeys[0]!.toBase58(),f.wallet.publicKey.toBase58());
+ const m=Message.from(Buffer.from(r.messageBase64!,"base64"));assert.equal(m.instructions.length,2);
+ const [price,action]=Transaction.populate(m).instructions;
+ assert(price!.programId.equals(ComputeBudgetProgram.programId));assert.equal(price!.keys.length,0);
+ assert.deepEqual(price!.data,ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}).data);
+ assert.equal(action!.programId.toBase58(),PROGRAM_ID);
+ assert.equal(r.priorityMicroLamports,0);
+ assert.equal(m.header.numRequiredSignatures,1);assert.equal(m.accountKeys[0]!.toBase58(),f.wallet.publicKey.toBase58());
  assert.equal(r.deployment?.artifactEquality,"rpc_bytes_match_reviewed_artifact");assert.equal(r.rewardPayment,"not_established");assert(!f.calls.some(c=>c.startsWith("send")));await f.reviewer.revalidate(r.reviewId!,r.wallet);
 });
 for(const [name,op,mutate,code] of [
@@ -94,7 +100,7 @@ test("expired lease and substituted signed transaction are rejected without broa
 test("status signatures, failures and wrong account postconditions never become confirmed",async t=>{
  const f=fixture(t),r=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58()),tx=Transaction.populate(Message.from(Buffer.from(r.messageBase64!,"base64")));tx.sign(f.wallet);const wire=tx.serialize().toString("base64");
  assert.equal((await f.reviewer.confirm(r.reviewId!,r.wallet,wire)).state,"unknown");
- f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"confirmed",err:{InstructionError:[0,{Custom:6000}]}}]};assert.equal((await f.reviewer.confirm(r.reviewId!,r.wallet,wire)).state,"failed");
+ f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"finalized",err:{InstructionError:[0,{Custom:6000}]}}]};assert.equal((await f.reviewer.confirm(r.reviewId!,r.wallet,wire)).state,"failed");
  f.responses.getSignatureStatuses.value[0].err=null;f.responses.getTransaction={slot:200,meta:{err:null},transaction:[wire,"base64"]};
  assert.equal((await f.reviewer.confirm(r.reviewId!,r.wallet,wire)).state,"unknown"); // status without actual initialized account is insufficient
  f.accounts.set(f.b.internship,f.originalParent); // Reuse the existing valid account fixture for the observed postcondition.
@@ -110,7 +116,7 @@ test("deployment missing mint and wrong ProgramData ownership are independently 
 for(const op of ["create_milestone","fund_milestone","assign_student","submit_milestone"] as const)test("confirmed exact transaction and "+op+" postconditions",async t=>{
  const f=fixture(t,op),r=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58());assert.equal(r.state,"ready_for_review");
  const tx=Transaction.populate(Message.from(Buffer.from(r.messageBase64!,"base64")));tx.sign(f.wallet);const wire=tx.serialize().toString("base64");
- f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"confirmed",err:null}]};f.responses.getTransaction={slot:200,meta:{err:null},transaction:[wire,"base64"]};
+ f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"finalized",err:null}]};f.responses.getTransaction={slot:200,meta:{err:null},transaction:[wire,"base64"]};
  if(op==="create_milestone")f.accounts.set(f.b.milestone,f.wrap(PROGRAM_ID,f.m));
  if(op==="fund_milestone"){
   const index=tx.compileMessage().accountKeys.findIndex(k=>k.toBase58()===f.ata);
@@ -161,35 +167,40 @@ function settlementFixture(t:TestContext,surplus=0n,changedAuthority=false){
  if(changedAuthority)f.accounts.set(f.ata,f.token(f.terms.student,1000n));
  return {...f,wallet,scope,studentAta,surplus,changedAuthority,input:{operation:"settle_milestone",workflow:scope}};
 }
-async function settledReceipt(f:ReturnType<typeof settlementFixture>){
+async function settledReceipt(f:ReturnType<typeof settlementFixture>,payer?:Keypair){
  const review=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58());assert.equal(review.state,"ready_for_review",JSON.stringify(review.blockers));
  await f.reviewer.revalidate(review.reviewId!,review.wallet);
- const tx=Transaction.populate(Message.from(Buffer.from(review.messageBase64!,"base64")));tx.sign(f.wallet);const wire=tx.serialize().toString("base64"),keys=tx.compileMessage().accountKeys.map(k=>k.toBase58()),destination=tx.instructions.at(-1)!.keys[9]!.pubkey.toBase58(),completion=deriveCompletion(f.b.milestone)[0].toBase58();
+ const compiled=Message.from(Buffer.from(review.messageBase64!,"base64")),tx=Transaction.populate(compiled),signed=new VersionedTransaction(compiled);
+ signed.sign(payer?[payer,f.wallet]:[f.wallet]);
+ const wire=Buffer.from(signed.serialize()).toString("base64"),keys=compiled.accountKeys.map(k=>k.toBase58()),destination=tx.instructions.at(-1)!.keys[9]!.pubkey.toBase58(),completion=deriveCompletion(f.b.milestone)[0].toBase58();
  const index=(a:string)=>keys.indexOf(a),tokenRow=(a:string,owner:string,amount:bigint)=>({accountIndex:index(a),mint:DEMO_MINT,owner,uiTokenAmount:{amount:amount.toString(),decimals:6}});
  const pre=keys.map(k=>f.accounts.get(k)?.lamports??0),post=pre.slice(),vaultRent=pre[index(f.vault)]!;
  post[index(f.vault)]=0;post[index(completion)]=1000000;if(f.changedAuthority)post[index(destination)]=1000000;
- post[index(review.wallet)]=pre[index(review.wallet)]!+vaultRent-5000-Number(review.rentLamports);
- const meta={err:null,fee:5000,preBalances:pre,postBalances:post,
+ const fee=review.feeLamports!;
+ post[index(review.wallet)]=pre[index(review.wallet)]!+vaultRent-Number(review.rentLamports)-(payer?0:fee);
+ if(payer)post[0]=pre[0]!-fee;
+ const meta={err:null,fee,preBalances:pre,postBalances:post,
   preTokenBalances:[tokenRow(f.studentAta,f.terms.student,100n),tokenRow(f.vault,deriveVaultAuthority(f.b.milestone)[0].toBase58(),10n+f.surplus),...(f.changedAuthority?[]:[tokenRow(destination,f.terms.sponsor,1000n)])],
   postTokenBalances:[tokenRow(f.studentAta,f.terms.student,110n),tokenRow(destination,f.terms.sponsor,(f.changedAuthority?0n:1000n)+f.surplus)]};
  f.m[272]=5;f.accounts.set(f.b.milestone,f.wrap(PROGRAM_ID,f.m));f.accounts.set(f.vault,null);f.accounts.set(f.studentAta,f.token(f.terms.student,110n));f.accounts.set(destination,f.token(f.terms.sponsor,(f.changedAuthority?0n:1000n)+f.surplus));
  const record=Buffer.alloc(249);createHash("sha256").update("account:CompletionRecord").digest().copy(record,0,0,8);
  for(const [offset,value] of [[8,f.b.milestone],[40,f.terms.student],[72,f.terms.sponsor],[104,f.terms.verifier],[136,f.b.submission]] as const)new PublicKey(value).toBuffer().copy(record,offset);
  f.m.copy(record,168,200,232);f.sub.copy(record,200,72,104);record.writeBigInt64LE(f.m.readBigInt64LE(264),232);record.writeBigInt64LE(BigInt(f.responses.getBlockTime),240);record[248]=deriveCompletion(f.b.milestone)[1];f.accounts.set(completion,f.wrap(PROGRAM_ID,record,false,1000000));
- f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"confirmed",err:null}]};f.responses.getTransaction={slot:200,meta,transaction:[wire,"base64"]};
+ f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"finalized",err:null}]};f.responses.getTransaction={slot:200,meta,transaction:[wire,"base64"]};
  return {review,wire,meta,tx,destination,completion,confirm:()=>f.reviewer.confirm(review.reviewId!,review.wallet,wire)};
 }
 for(const surplus of [0n,7n])for(const changed of [false,true])test("exact settlement receipt: surplus="+surplus+", changed sponsor ATA authority="+changed,async t=>{
  const f=settlementFixture(t,surplus,changed),x=await settledReceipt(f),v=await x.confirm();assert.equal(v.state,"confirmed");assert.equal(v.rewardPayment,"exact_reward_confirmed");assert.equal(v.settlement?.rewardAmountRaw,"10");assert.equal(v.settlement?.studentBeforeRaw,"100");assert.equal(v.settlement?.studentAfterRaw,"110");assert.equal(v.settlement?.sponsorSurplusRaw,surplus.toString());assert.equal(v.settlement?.completion,x.completion);
  assert.equal((await f.reviewer.review(f.input,f.wallet.publicKey.toBase58())).state,"blocked");await assert.rejects(f.reviewer.broadcast(),{code:"live_execution_disabled"});assert(!f.calls.some(c=>c.startsWith("send")));
 });
-for(const fault of ["student_delta","surplus_delta","rent_destination","missing_metadata","wrong_wire","processed_only","missing_completion","fee_changed","rent_cap_exceeded"])test("settlement receipt refuses "+fault,async t=>{
+for(const fault of ["student_delta","surplus_delta","rent_destination","missing_metadata","wrong_wire","confirmed_only","processed_only","missing_completion","fee_changed","rent_cap_exceeded"])test("settlement receipt refuses "+fault,async t=>{
  const f=settlementFixture(t,7n),x=await settledReceipt(f);
  if(fault==="student_delta")x.meta.postTokenBalances[0]!.uiTokenAmount.amount="111";
  if(fault==="surplus_delta")x.meta.postTokenBalances[1]!.uiTokenAmount.amount="1008";
  if(fault==="rent_destination")x.meta.postBalances[x.tx.compileMessage().accountKeys.findIndex(k=>k.toBase58()===f.terms.sponsor)]!--;
  if(fault==="missing_metadata")delete (x.meta as any).preTokenBalances;
  if(fault==="wrong_wire")f.responses.getTransaction.transaction[0]="wrong";
+ if(fault==="confirmed_only")f.responses.getSignatureStatuses.value[0].confirmationStatus="confirmed";
  if(fault==="processed_only")f.responses.getSignatureStatuses.value[0].confirmationStatus="processed";
  if(fault==="fee_changed")x.meta.fee++;
  if(fault==="rent_cap_exceeded")x.meta.postBalances[x.tx.compileMessage().accountKeys.findIndex(k=>k.toBase58()===x.completion)]!++;
@@ -283,6 +294,11 @@ test("two independently partial-signed messages merge, verify and submit exactly
  const f=await controlledAttestation(t),job=await f.coordinator.dispatch(f.input,f.student,()=>{});await f.coordinator.drain();const payer=f.payer.publicKey.toBase58();
  const review=await f.coordinator.review(job.jobId,f.verifier);
  // Retrieve the exact message through the same base58 representation supplied to Phantom.
+ assert.equal(review.priorityMicroLamports,0);
+ assert.equal(review.instructions.length,2);
+ assert.equal(review.instructions[0]!.programId,ComputeBudgetProgram.programId.toBase58());
+ assert.equal(review.instructions[0]!.dataBase64,ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}).data.toString("base64"));
+ assert.equal(review.instructions[1]!.programId,PROGRAM_ID);
  const alphabet="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";let number=0n;for(const c of review.messageBase58)number=number*58n+BigInt(alphabet.indexOf(c));let h=number.toString(16);if(h.length%2)h="0"+h;const leading=review.messageBase58.length-review.messageBase58.replace(/^1+/,"").length;const bytes=Buffer.concat([Buffer.alloc(leading),Buffer.from(h,"hex")]);
 
  const payerReview=await f.coordinator.review(job.jobId,payer);
@@ -306,7 +322,7 @@ test("two independently partial-signed messages merge, verify and submit exactly
  }
  assert.equal((await f.coordinator.review(job.jobId,payer)).signatureCount,2);assert.equal((await f.coordinator.broadcast(job.jobId,payer,()=>{})).state,"submitted");assert.equal(f.sends(),1);await assert.rejects(f.coordinator.broadcast(job.jobId,payer,()=>{}));assert.equal(f.sends(),1);
  const wire=f.lastWire()!;
- f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"confirmed",err:false}]};
+ f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"finalized",err:false}]};
  f.responses.getTransaction={slot:200,transaction:[wire,"base64"],meta:{err:false}};
  assert.equal((await f.coordinator.confirm(job.jobId,payer)).state,"unknown");
  const error={InstructionError:[0,{Custom:6000}]};
@@ -329,7 +345,7 @@ test("settlement reward cannot change behind an unchanged instruction under its 
  const f=settlementFixture(t,7n),review=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58());f.m.writeBigUInt64LE(12n,240);f.accounts.set(f.b.milestone,f.wrap(PROGRAM_ID,f.m));await assert.rejects(f.reviewer.revalidate(review.reviewId!,review.wallet),{code:"transaction_changed"});
 });
 test("read-only recovery after a lost response reuses the original exact wire without another send",async t=>{
- const f=await controlledWallet(t);await f.reviewer.authorize(f.review.reviewId!,f.review.wallet);await f.reviewer.submission(f.review.reviewId!,f.review.wallet,f.wire);f.accounts.set(f.b.internship,f.originalParent);f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"confirmed",err:null}]};f.responses.getTransaction={slot:200,meta:{err:null},transaction:[f.wire,"base64"]};
+ const f=await controlledWallet(t);await f.reviewer.authorize(f.review.reviewId!,f.review.wallet);await f.reviewer.submission(f.review.reviewId!,f.review.wallet,f.wire);f.accounts.set(f.b.internship,f.originalParent);f.responses.getSignatureStatuses={context:{slot:200},value:[{slot:200,confirmationStatus:"finalized",err:null}]};f.responses.getTransaction={slot:200,meta:{err:null},transaction:[f.wire,"base64"]};
  const recovered=await f.reviewer.recover(f.input,f.review.wallet);assert.equal(recovered.confirmation?.state,"confirmed");assert.equal(f.sends(),1);await assert.rejects(f.reviewer.recover(f.input,f.student.publicKey.toBase58()));f.responses.getSignatureStatuses=new Error("outage");assert.equal((await f.reviewer.confirm(f.review.reviewId!,f.review.wallet,f.wire)).state,"confirmed");
 });
 test("revoked signer session during partial validation cannot leave a usable signature",async t=>{
@@ -356,7 +372,8 @@ for(const stopped of ["wallet rejection","approval expiry","browser interruption
  if(stopped==="approval expiry")f.setApproval({...f.action,expiresAt:new Date(0).toISOString()});
  const reopened=new LifecycleStore(join(f.dir,"ledger.sqlite"));t.after(()=>reopened.close());
  assert.equal(reopened.applicationTransactions.get(id)?.sendReserved,false);
- const restart=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,()=>Date.now(),f.actions);
+ const reviewTime=Date.now();
+ const restart=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,()=>reviewTime,f.actions);
  assert.equal((await restart.review(f.input,wallet)).liveExecution,false);
  f.setApproval({...f.action,id:"replacement",reopensAttempt:id});
  const stillLive=await restart.review(f.input,wallet);
@@ -433,4 +450,163 @@ test("an interrupted attestation preparation is fenced by a new durable generati
  }finally{release();await f.coordinator.drain();}
  assert.equal(f.runs(),2);await assert.rejects(f.coordinator.review(initial.jobId,f.verifier));
  assert.equal((await restart.review(initial.jobId,f.verifier)).signatureCount,0);assert.equal(f.sends(),0);
+});
+
+test("configured public upgrade authority enables exact review without enabling signing", async t => {
+ const f=fixture(t),authority=f.verifierKeypair.publicKey;
+ const account=f.accounts.get(f.pd),bytes=Buffer.from(account.data[0],"base64");
+ bytes[12]=1;authority.toBuffer().copy(bytes,13);f.accounts.set(f.pd,f.wrap(UPGRADEABLE_LOADER,bytes));
+ const wallet=f.wallet.publicKey.toBase58();
+ assert.deepEqual((await f.reviewer.review(f.input,wallet)).blockers,["upgrade_authority_policy_unapproved"]);
+ const view=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,()=>Date.now(),undefined,authority.toBase58());
+ const review=await view.review(f.input,wallet);
+ assert.equal(review.state,"ready_for_review");assert.equal(review.liveExecution,false);
+ assert.equal(review.instructions?.length,2);assert.equal(review.priorityMicroLamports,0);assert.equal(review.feeLamports,5000);
+ await assert.rejects(view.authorize(review.reviewId!,wallet),{code:"live_execution_disabled"});
+});
+
+for(const deposit of [0,550000])test("settlement plans canonical student ATA and quotes only its required top-up: "+deposit,async t=>{
+ const f=settlementFixture(t);
+ f.accounts.set(f.studentAta,deposit===0?null:f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0),false,deposit));
+ const view=await f.reviewer.review(f.input,f.wallet.publicKey.toBase58());
+ assert.equal(view.state,"ready_for_review",JSON.stringify(view.blockers));
+ assert.equal(view.rentLamports,2000000-deposit);
+ assert.equal(view.instructions?.length,3);assert.equal(view.priorityMicroLamports,0);
+ const provision=view.instructions![1]!;
+ assert.equal(provision.programId,"ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
+ assert.equal(provision.keys[1]!.pubkey,f.studentAta);
+ assert.equal(provision.keys[2]!.pubkey,f.terms.student);
+ assert.equal(provision.keys[3]!.pubkey,DEMO_MINT);
+ assert.equal(provision.keys[5]!.pubkey,TOKEN_PROGRAM_ID);
+ assert.equal(provision.dataBase64,"AQ==");
+ f.accounts.set(f.studentAta,f.token(f.terms.sponsor,100n));
+ assert.equal((await f.reviewer.review(f.input,view.wallet)).state,"blocked");
+});
+
+
+for(const op of ["create_internship","create_milestone","fund_milestone","assign_student","submit_milestone"] as const)
+test("paired review preserves actual instruction roles for "+op,async t=>{
+  const f=fixture(t,op),wallet=f.wallet.publicKey.toBase58(),payer=Keypair.generate().publicKey.toBase58();
+  f.accounts.set(payer,f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0)));
+  f.responses.simulateTransaction={context:{slot:200},value:{err:null}};
+  const single=await f.reviewer.review(f.input,wallet);
+  const reviewer=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,undefined,undefined,payer,true);
+  const review=await reviewer.review(f.input,wallet);
+  assert.equal(review.unsignedSimulation,"passed");
+  assert.deepEqual(review.instructions,single.instructions);
+  assert.deepEqual(Message.from(Buffer.from(review.messageBase64!,"base64")).accountKeys.slice(0,2).map(k=>k.toBase58()),[payer,wallet]);
+  assert.equal(review.liveExecution,false);
+  await assert.rejects(reviewer.pair("pair-status",review.reviewId!,Keypair.generate().publicKey.toBase58(),undefined),{code:"review_unavailable"});
+  await assert.rejects(reviewer.pair("pair-authorize",review.reviewId!,wallet,undefined),{code:"live_execution_disabled"});
+});
+
+test("paired browser operation verifies isolated signatures and guards one explicit send",async t=>{
+  const f=fixture(t),wallet=f.wallet.publicKey.toBase58(),payer=Keypair.generate(),feePayer=payer.publicKey.toBase58();
+  f.accounts.set(feePayer,f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0)));
+  f.responses.simulateTransaction={context:{slot:200},value:{err:null}};
+  f.responses.getFeeForMessage.value=10000;
+  const preview=await f.reviewer.review(f.input,wallet);
+  const approval=approvalConfiguration({id:"paired-browser-action",operationKey:preview.operationKey,scopeDigest:preview.scopeDigest,wallet,
+    additionalSigner:feePayer,expiresAt:new Date(Date.now()+60000).toISOString(),maxFeeLamports:10000,maxRentLamports:1000000});
+  let sends=0,wireSent="";
+  const actions=new ControlledActions(f.store,async()=>approval,async(_url,init)=>{
+    const {transactionId}=await import("../src/devnet-execution.js");
+    const body=JSON.parse(String(init!.body));
+    assert.equal(body.method,"sendTransaction");
+    assert.deepEqual(body.params[1],{encoding:"base64",skipPreflight:false,preflightCommitment:"confirmed",maxRetries:0});
+    wireSent=body.params[0];sends++;
+    return Response.json({jsonrpc:"2.0",id:body.id,result:transactionId(VersionedTransaction.deserialize(Buffer.from(wireSent,"base64")).signatures[0]!)});
+  });
+  fixtureArtifactApproval(actions,f.artifact.sha256);
+  let allowBroadcast=false;
+  const reviewer=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,actions,undefined,feePayer,true,async()=>{if(!allowBroadcast)throw Error("missing_final_approval");});
+  const review=await reviewer.review(f.input,wallet);
+  assert.equal(review.liveExecution,true);
+  const id=review.reviewId!,message=Buffer.from(review.messageBase64!,"base64");
+  const sign=(keys:Keypair[],bytes=message)=>{const tx=new VersionedTransaction(Message.from(bytes));tx.sign(keys);return Buffer.from(tx.serialize()).toString("base64");};
+  await assert.rejects(reviewer.authorize(id,wallet),{code:"paired_execution_required"});
+  await assert.rejects(reviewer.pair("pair-authorize",id,feePayer,undefined));
+  await assert.rejects(reviewer.pair("pair-confirm",id,wallet,undefined));
+  await reviewer.pair("pair-authorize",id,wallet,undefined);
+  await assert.rejects(reviewer.pair("pair-validate",id,wallet,sign([payer])));
+  await assert.rejects(reviewer.pair("pair-validate",id,wallet,sign([payer,f.wallet])));
+  const altered=Buffer.from(message);altered[altered.length-1]=altered[altered.length-1]!^1;
+  await assert.rejects(reviewer.pair("pair-validate",id,wallet,sign([f.wallet],altered)),{code:"transaction_substitution"});
+  await reviewer.pair("pair-validate",id,wallet,sign([f.wallet]));
+  await assert.rejects(reviewer.pair("pair-broadcast",id,feePayer,undefined));
+  await assert.rejects(reviewer.pair("pair-validate",id,feePayer,sign([payer])));
+  await reviewer.pair("pair-authorize",id,feePayer,undefined);
+  await reviewer.pair("pair-validate",id,feePayer,sign([payer]));
+  await assert.rejects(reviewer.pair("pair-broadcast",id,wallet,undefined));
+  assert.equal(sends,0);
+  await assert.rejects(reviewer.pair("pair-broadcast",id,feePayer,undefined),/missing_final_approval/);
+  assert.equal((await reviewer.pair("pair-final-review",id,feePayer,undefined)).kind,"wallet_pair_final_review");
+  assert.equal(sends,0);
+  allowBroadcast=true;
+  const broadcast=await Promise.allSettled([reviewer.pair("pair-broadcast",id,feePayer,undefined),
+    reviewer.pair("pair-broadcast",id,feePayer,undefined)]);
+  assert.equal(broadcast.filter(result=>result.status==="fulfilled").length,1);
+  assert.equal(sends,1);
+  assert.equal(wireSent,sign([payer,f.wallet]));
+  const result=broadcast.find(result=>result.status==="fulfilled")!.value;
+  assert.equal(result.kind,"wallet_execution_submission");
+  if(result.kind!=="wallet_execution_submission")assert.fail();
+  f.responses.getSignatureStatuses.value=[{slot:200,err:null,confirmationStatus:"finalized"}];
+  f.responses.getTransaction={slot:200,transaction:[wireSent,"base64"],meta:{
+    err:null,fee:10000,preBalances:[100000000,100000000,0,0,0,0],postBalances:[99990000,99000000,1000000,0,0,0]}};
+  f.accounts.set(f.b.internship,f.originalParent);
+  assert.equal((await reviewer.pair("pair-confirm",id,wallet,undefined)).state,"confirmed");
+  assert.equal(sends,1);
+});
+
+test("paired review rejects payer alias, failed simulation, and a stale blockhash",async t=>{
+  const f=fixture(t),wallet=f.wallet.publicKey.toBase58(),payer=Keypair.generate().publicKey.toBase58();
+  f.accounts.set(payer,f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0)));
+  const reviewer=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,undefined,undefined,payer,true);
+  const alias=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,undefined,undefined,wallet,true);
+  assert.deepEqual((await alias.review(f.input,wallet)).blockers,["invalid_browser_fee_payer"]);
+  f.responses.simulateTransaction={context:{slot:200},value:{err:"InstructionError"}};
+  assert.deepEqual((await reviewer.review(f.input,wallet)).blockers,["unsigned_simulation_failed"]);
+  f.responses.isBlockhashValid.value=false;
+  assert.deepEqual((await reviewer.review(f.input,wallet)).blockers,["expired_blockhash"]);
+});
+
+test("paired settlement assigns rent and vault return to sponsor while charging only network fee to the separate payer",async t=>{
+ const f=settlementFixture(t,7n),payer=Keypair.generate(),feePayer=payer.publicKey.toBase58();
+ f.accounts.set(feePayer,f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0)));
+ f.responses.simulateTransaction={context:{slot:200},value:{err:null}};
+ f.responses.getFeeForMessage.value=10000;
+ f.reviewer=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,undefined,undefined,feePayer,true);
+ const receipt=await settledReceipt(f,payer),confirmed=await receipt.confirm();
+ assert.equal(confirmed.state,"confirmed");
+ assert.equal(confirmed.settlement?.studentAfterRaw,"110");
+ assert.equal(confirmed.settlement?.sponsorSurplusRaw,"7");
+ assert.equal(confirmed.settlement?.vaultClosed,true);
+ receipt.meta.postBalances[0]!--;
+ assert.equal((await receipt.confirm()).state,"unknown");
+});
+
+test("operator-prepared review identifies expired draft and approval, and admits only the restored sponsor scope",async t=>{
+  const f=fixture(t),wallet=f.wallet.publicKey.toBase58(),payer=Keypair.generate().publicKey.toBase58();
+  f.accounts.set(payer,f.wrap(SystemProgram.programId.toBase58(),Buffer.alloc(0)));
+  f.responses.simulateTransaction={context:{slot:200},value:{err:null}};
+  f.responses.getFeeForMessage.value=10000;
+  const preview=await f.reviewer.review(f.input,wallet);
+  const action={id:"prepared-pair-action",operationKey:preview.operationKey,scopeDigest:preview.scopeDigest,wallet,additionalSigner:payer,
+    expiresAt:new Date(0).toISOString(),maxFeeLamports:10000,maxRentLamports:1000000};
+  let draft:unknown={...f.input,workflow:{...f.workflow,terms:{...f.terms,assignBy:"1",submitBy:"2"}}};
+  const actions=new ControlledActions(f.store,async()=>approvalConfiguration(action));
+  fixtureArtifactApproval(actions,f.artifact.sha256);
+  const reviewer=new WalletExecutionReviewer(f.rpc,async()=>f.artifact,undefined,actions,undefined,payer,true,undefined,async()=>draft);
+  await assert.rejects(reviewer.reviewPreparedPair(wallet),{code:"invalid_deadlines"});
+  draft=f.input;
+  await assert.rejects(reviewer.reviewPreparedPair(wallet),{code:"signing_approval_expired"});
+  action.expiresAt=new Date(Date.now()+60000).toISOString();
+  await assert.rejects(reviewer.reviewPreparedPair(payer),{code:"workflow_forbidden"});
+  const review=await reviewer.reviewPreparedPair(wallet);
+  assert.equal(review.liveExecution,true);
+  assert.equal(review.unsignedSimulation,"passed");
+  assert.equal(review.feePayer,payer);
+  await reviewer.pair("pair-authorize",review.reviewId!,wallet,undefined);
+  await assert.rejects(reviewer.reviewPreparedPair(wallet),{code:"application_attempt_not_reopenable"});
 });

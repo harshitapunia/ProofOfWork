@@ -1,4 +1,4 @@
-import { Transaction, type TransactionInstruction } from "@solana/web3.js";
+import { ComputeBudgetProgram, Transaction, type TransactionInstruction } from "@solana/web3.js";
 import { AttestationAuthorizer, buildAttestMilestoneInstruction } from "./attestation.js";
 import type { AttestationState, AttestationStateReader } from "./attestation-chain.js";
 import { PROGRAM_ID, key } from "./commitments.js";
@@ -26,6 +26,7 @@ export interface TransactionPolicyConfig {
   feePayer: string; // Explicit approved separate payer; no fallback or inferred wallet.
   maxAgeMs: number; // Applies to observations and approvals; must be <= 30 seconds.
   minRemainingBlockHeights: number;
+  explicitZeroPriorityFee?: boolean;
 }
 interface Record {
   state: AttestationState; wire: Buffer; message: Buffer;
@@ -94,13 +95,13 @@ export class AttestationTransactionPolicy {
     this.fresh(o.observedAtMs);
     return o;
   }
-  /** Accepts only size-bounded, canonical unsigned legacy wire bytes containing exactly one instruction. */
+  /** Accepts only size-bounded, canonical unsigned legacy wire bytes for the configured attestation policy. */
   private parse(wire: Buffer): Transaction {
     requirePolicy(wire.length > 0 && wire.length <= 1232, "unsupported_transaction");
     try {
       const tx = Transaction.from(wire); // Versioned messages are intentionally unsupported.
       requirePolicy(tx.signatures.every(s => s.signature === null), "signed_transaction_not_supported");
-      requirePolicy(!tx.nonceInfo && tx.instructions.length === 1, "unauthorized_instructions");
+      requirePolicy(!tx.nonceInfo && tx.instructions.length === (this.#config.explicitZeroPriorityFee ? 2 : 1), "unauthorized_instructions");
       requirePolicy(tx.serialize({ requireAllSignatures: false, verifySignatures: false }).equals(wire), "noncanonical_transaction");
       return tx;
     } catch (error) {
@@ -114,7 +115,9 @@ export class AttestationTransactionPolicy {
       && ix.keys[0]?.pubkey.toBase58() === this.#config.verifier, "incorrect_authorized_instruction");
     const payer = key(this.#config.feePayer);
     requirePolicy(!payer.equals(ix.programId) && ix.keys.every(k => !payer.equals(k.pubkey)), "fee_payer_alias");
-    return new Transaction({ feePayer: payer, recentBlockhash: o.blockhash }).add(ix);
+    const tx = new Transaction({ feePayer: payer, recentBlockhash: o.blockhash });
+    if (this.#config.explicitZeroPriorityFee) tx.add(ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}));
+    return tx.add(ix);
   }
   /**
    * Consumes a trusted evidence ticket and checks the proposal against exact authorized transaction bytes.
@@ -126,7 +129,9 @@ export class AttestationTransactionPolicy {
     const issued = this.now();
     const wire = Buffer.from(proposal); // Snapshot before the first await.
     const candidate = this.parse(wire);
-    const candidateIx = candidate.instructions[0]!;
+    const candidateIx = candidate.instructions.at(-1)!;
+    if (this.#config.explicitZeroPriorityFee)
+      requirePolicy(sameInstruction(candidate.instructions[0]!,ComputeBudgetProgram.setComputeUnitPrice({microLamports:0})), "unauthorized_instructions");
     const milestone = candidateIx.keys[2]?.pubkey.toBase58();
     requirePolicy(milestone, "incorrect_accounts");
     const initial = structuredClone(await this.chain.read(milestone));

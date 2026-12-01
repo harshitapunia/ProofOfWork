@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { PublicKey, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction, SystemProgram } from "@solana/web3.js";
+import { ComputeBudgetProgram, PublicKey, Transaction, TransactionInstruction, TransactionMessage, VersionedTransaction, SystemProgram } from "@solana/web3.js";
 import { AttestationAuthorizer, AttestationError, buildAttestMilestoneInstruction } from "../src/attestation.js";
 import { DevnetAttestationReader } from "../src/attestation-chain.js";
 import { AttestationTransactionPolicy, TransactionPolicyError, type BlockhashObservation } from "../src/transaction-policy.js";
@@ -210,4 +210,23 @@ for (const phase of ["authorize", "consume"] as const) {
       await assert.rejects(f.policy.consume(approval), code("invalid_transaction_authorization"));
     }
   });
+}
+
+test("controlled attestation accepts exactly one zero-price instruction before the attestation",async()=>{
+  const f=await setup();
+  const policy=new AttestationTransactionPolicy(f.authorizer,f.chain,f.source,{...f.config,explicitZeroPriorityFee:true},()=>0);
+  const candidate=f.tx();
+  candidate.instructions.unshift(ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}));
+  const approval=await policy.authorize(f.ticket,wire(candidate));
+  assert.deepEqual(await policy.consume(approval),candidate.serializeMessage());
+});
+for(const [label,prefix] of [["nonzero price",[ComputeBudgetProgram.setComputeUnitPrice({microLamports:1})]],
+ ["extra budget instruction",[ComputeBudgetProgram.setComputeUnitPrice({microLamports:0}),ComputeBudgetProgram.setComputeUnitLimit({units:200000})]]] as const){
+ test("controlled attestation refuses "+label,async()=>{
+  const f=await setup();
+  const policy=new AttestationTransactionPolicy(f.authorizer,f.chain,f.source,{...f.config,explicitZeroPriorityFee:true},()=>0);
+  const candidate=f.tx();
+  candidate.instructions.unshift(...prefix);
+  await assert.rejects(policy.authorize(f.ticket,wire(candidate)),code("unauthorized_instructions"));
+ });
 }

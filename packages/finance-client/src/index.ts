@@ -177,11 +177,14 @@ export interface SettlementReadRpc {
 export interface PrepareSettlementInput extends SettlementInput {
   /** Public caller-scoped reservation, not a secret. Use a fresh seed after an address collision. */
   fallbackSeed?: string;
+  /** Include canonical student ATA creation when the destination is absent or safely prefunded. */
+  provisionStudentAta?: boolean;
 }
 export interface PreparedSettlement {
   transaction: Transaction;
   sponsorDestination: PublicKey;
   destinationKind: "canonical" | "existing" | "created" | "prefunded";
+  createsStudentAta?: true;
 }
 function accountCopy(account: AccountInfo<Buffer> | null): AccountInfo<Buffer> | null {
   if (account === null) return null;
@@ -219,6 +222,7 @@ export async function prepareSettlementTransaction(input: PrepareSettlementInput
     tokenProgram: input.tokenProgram === undefined ? TOKEN_PROGRAM_ID : key(input.tokenProgram),
     ...(input.sponsorDestination === undefined ? {} : { sponsorDestination: key(input.sponsorDestination) }),
   };
+  const provisionStudentAta = input.provisionStudentAta === true;
   const seed = input.fallbackSeed === undefined ? undefined : fallbackSeed(input.fallbackSeed);
   const initial = settleMilestoneInstruction(normalized);
   const caller = key(normalized.caller), owner = key(normalized.sponsor), student = key(normalized.student);
@@ -265,8 +269,17 @@ export async function prepareSettlementTransaction(input: PrepareSettlementInput
   check(tokenDestination(vaultAccount!, vaultAuthority) && vaultAccount!.data.readUInt32LE(72) === 0
     && vaultAccount!.data.readUInt32LE(129) === 0
     && vaultAccount!.data.readBigUInt64LE(64) >= m.readBigUInt64LE(240), "invalid_vault");
-  check(tokenDestination(accounts[6]!, student), "invalid_student_destination");
+  const studentAccount = accounts[6]!;
+  const createsStudentAta = provisionStudentAta && (studentAccount === null || (!studentAccount.executable
+    && studentAccount.owner.equals(SystemProgram.programId) && studentAccount.data.length === 0));
+  check(createsStudentAta || tokenDestination(studentAccount, student), "invalid_student_destination");
   const tx = new Transaction(); tx.feePayer = caller;
+  if (createsStudentAta) {
+    check(![caller, owner, student, vault, canonical, completion].some(address => address.equals(studentAta)), "invalid_student_destination");
+    tx.add(new TransactionInstruction({ programId: key(ASSOCIATED_TOKEN_PROGRAM_ID), data: Buffer.from([1]),
+      keys: [meta(caller,true,true), meta(studentAta,true), meta(student), meta(key(DEMO_MINT)),
+        meta(SystemProgram.programId), meta(key(TOKEN_PROGRAM_ID))] }));
+  }
   let destination = canonical;
   let kind: PreparedSettlement["destinationKind"] = "canonical";
   if (!tokenDestination(accounts[7]!, owner)) {
@@ -302,7 +315,7 @@ export async function prepareSettlementTransaction(input: PrepareSettlementInput
     }
   }
   tx.add(settleMilestoneInstruction({ ...normalized, sponsorDestination: destination }));
-  return { transaction: tx, sponsorDestination: destination, destinationKind: kind };
+  return { transaction: tx, sponsorDestination: destination, destinationKind: kind, ...(createsStudentAta ? {createsStudentAta:true as const} : {}) };
 }
 
 /** Public, unsigned lifecycle inputs; account addresses are always derived. */

@@ -11,11 +11,14 @@ test('browser paths and methods match exact backend dispatch for existing routes
   const prefix = routes.match(/const PREFIX = "([^"]+)";/)?.[1]; assert.equal(prefix, '/api/v1/');
   assert.equal(HEALTH_PATH, prefix + 'health');
   assert.equal(WORKFLOW_PATH, prefix + 'workflow/prepare');
-  assert.match(routes, /const preparation = attestationAction!==undefined \|\| path === PREFIX \+ "workflow\/prepare"/);
+  assert.match(routes, /const preparation = marketplace !== undefined \|\| attestationAction!==undefined \|\| path === PREFIX \+ "workflow\/prepare"/);
   assert.match(routes, /if \(path === PREFIX \+ \"health\"\)/);
   const declaration = routes.match(/const auth = \[([^\]]+)\]\.includes\(path\);/)?.[1]; assert(declaration);
   const authPaths = [...declaration.matchAll(/PREFIX \+ "([^"]+)"/g)].map(m => prefix + m[1]);
-  assert.deepEqual(authPaths, Object.values(AUTH_ROUTES));
+  const { session, ...postAuth } = AUTH_ROUTES;
+  assert.equal(session, prefix + "auth/session");
+  assert.match(routes, /const sessionRead = path === PREFIX \+ "auth\/session"/);
+  assert.deepEqual(authPaths, Object.values(postAuth));
   assert.match(routes, /const method = auth \|\| preparation \? "POST" : "GET";/);
   assert.match(api, /method: body \? "POST" : "GET"/);
   const pattern = routes.match(/const match = (\/[^\n]+\/)\.exec\(path\);/)?.[1]; assert(pattern);
@@ -30,14 +33,14 @@ test('browser paths and methods match exact backend dispatch for existing routes
   assert.match(api, /p.signMessage\(bytes, "utf8"\)/);
 });
 test('browser source has no transaction signing, sending, custody or token storage capabilities', () => {
-  const source = ['api.ts','App.tsx','Workflow.tsx','WorkflowStatus.tsx','demo.ts','routes.ts'].map(f => readFileSync('src/' + f,'utf8')).join('\n');
+  const source = ['api.ts','App.tsx','Workflow.tsx','Marketplace.tsx','WorkflowStatus.tsx','demo.ts','routes.ts'].map(f => readFileSync('src/' + f,'utf8')).join('\n');
   assert.doesNotMatch(source, /signTransaction|signAndSendTransaction|sendRawTransaction|localStorage|sessionStorage|privateKey|secretKey|seedPhrase/);
   assert.match(source, /rewardPayment: "not_established"/);
-  assert.match(source, /Fictional records\. No live Devnet data/);
+  assert.match(source, /fictional opportunities, simulated progress and no live rewards/);
 });
 
 test('wallet execution gate is explicit and browser has no automatic send or custody capability',()=>{
- const files=['api.ts','App.tsx','Workflow.tsx','WorkflowStatus.tsx','ExecutionReview.tsx','wallet-execution.ts','demo.ts','routes.ts'];
+ const files=['api.ts','App.tsx','Workflow.tsx','Marketplace.tsx','WorkflowStatus.tsx','ExecutionReview.tsx','wallet-execution.ts','demo.ts','routes.ts'];
  const source=files.map(f=>readFileSync('src/'+f,'utf8')).join('\n');
  assert.doesNotMatch(source,/sendRawTransaction|localStorage|sessionStorage|privateKey|secretKey|seedPhrase/);
  assert.match(readFileSync('src/wallet-execution.ts','utf8'),/LIVE_WALLET_EXECUTION = false/);

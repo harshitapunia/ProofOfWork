@@ -9,10 +9,13 @@ interface Review {
   feePayer: string;
   verifier: string;
   messageBase58: string;
+  messageBase64: string;
   expiresAt: string;
   liveExecution: boolean;
   signatureCount: number;
   feeLamports: number;
+  priorityMicroLamports: 0;
+  instructions: unknown[];
   scopeDigest: string;
   operationKey: string;
 }
@@ -29,6 +32,7 @@ export function AttestationReview({
     [busy, setBusy] = useState(false),
     [error, setError] = useState(""),
     [status, setStatus] = useState("");
+  const [finalized, setFinalized] = useState<{signature:string;slot:number}|null>(null);
   const generation = useRef(0),
     signed = useRef(false),
     sent = useRef(false);
@@ -78,7 +82,7 @@ export function AttestationReview({
           {...body,reviewId:review.reviewId}
         );
         check(review, n);
-        const wire = await requestPhantomTransaction(getWallet(), review);
+        const wire = await requestPhantomTransaction(getWallet(), {...review,requiredSignerOrder:[review.feePayer,review.verifier]});
         check(review, n);
         const wireBase64 = btoa(
           Array.from(wire, (b) => String.fromCharCode(b)).join("")
@@ -111,18 +115,16 @@ export function AttestationReview({
               ". Confirm separately; never automatically resend."
           );
       } else {
-        const result = await request<{ state: string; signature: string }>(
+        const result = await request<{ state: string; signature: string; finalizedSlot?:number }>(
           "/api/v1/attestation/confirm",
           "attestation_confirmation",
           body
         );
-        if (n === generation.current)
-          setStatus(
-            result.data.state +
-              ": " +
-              result.data.signature +
-              ". Refresh the milestone observation separately."
-          );
+        if (n === generation.current) {
+          const {state,signature,finalizedSlot}=result.data;
+          if(state==="confirmed"&&finalizedSlot!==undefined)setFinalized({signature,slot:finalizedSlot});
+          setStatus(state+": "+signature+". Refresh the milestone observation for the current status.");
+        }
       }
     } catch (e) {
       if (n === generation.current) {
@@ -150,6 +152,7 @@ export function AttestationReview({
           autoComplete="off"
           onChange={(e) => {
             generation.current++;
+            setFinalized(null);
             setJobId(e.target.value);
             setReview(null);
             setStatus("");
@@ -196,10 +199,11 @@ export function AttestationReview({
         <div className="notice">
           <p>
             Verifier: {review.verifier}. Fee payer: {review.feePayer}. Fee:{" "}
-            {review.feeLamports} lamports. Checked signatures:{" "}
+            {review.feeLamports} lamports · priority fee {review.priorityMicroLamports===0?"0":"not established"}. Checked signatures:{" "}
             {review.signatureCount}/2. Expires: {review.expiresAt}.
           </p>
           <p>Scope commitment: {review.scopeDigest}</p>
+          <details><summary>Exact instructions and account roles</summary><pre className="table-scroll">{JSON.stringify(review.instructions,null,2)}</pre></details>
           <label>
             Exact attestation message (base58)
             <textarea readOnly value={review.messageBase58} />
@@ -207,6 +211,7 @@ export function AttestationReview({
         </div>
       )}
       {status && <p role="status">{status}</p>}
+      {finalized && <p role="status">Finalized at Devnet slot {finalized.slot}. <a href={"https://explorer.solana.com/tx/"+encodeURIComponent(finalized.signature)+"?cluster=devnet"}>View finalized attestation</a></p>}
       {error && <p role="alert">{error}</p>}
     </section>
   );

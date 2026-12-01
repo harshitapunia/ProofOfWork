@@ -54,26 +54,13 @@ the checked build at startup; rebuild and restart to change them.
 
 ## Actual application flow
 
-Open the landing page, select a workspace, choose **Backend API**, and inspect
-the real public health result (limited readiness; storage/chain not probed).
-Connect an existing Phantom wallet and approve the exact server-provided
-read-only Devnet message. No transaction or payment is authorized. The existing
-backend verifies strict raw Ed25519; no signIn reconstruction, OCMS, hardware
-transaction fallback or signing workaround is introduced.
+Open the landing page, choose **I'm a Student** or **I'm an Organisation**, and connect Phantom. Approve the login message to establish a wallet session. Transaction reviews and approvals are separate. Workspace choice changes the interface. The server checks the recorded wallet for each authenticated action.
 
-Same-origin requests retain the secure requester/session cookies, exact Host and
-Origin checks, HttpOnly, Secure, SameSite=Strict, replay protection and expiry.
-Supply a real job UUID from your coordinator: the wallet must match that job's
-recorded sponsor/student. The UI calls the existing job, milestone and execution
-routes and displays their real provenance and reconciliation observations.
-Unrelated wallets and unknown jobs remain indistinguishable 404s. No listing API
-exists. Signing in does not create a job or prove a global organization/student role.
+The organisation dashboard publishes and manages local internship listings and accepts applicants. The student dashboard reads available listings and the signed-in student's applications. A local acceptance alone does not establish a finalized assignment. The milestone status view distinguishes application, verification and reward progress. **Verifier sign-in** provides a private verification record lookup and the existing scoped review controls.
 
-Sign out to revoke the server session and expire its cookie. Existing browser
-cookie-operation serialization, expiry, disconnected-wallet and stale-result
-handling remain. Sessions/challenges are in memory in one instance; restart
-invalidates sessions. No persistent/distributed or cross-tab coordination is
-claimed. The original CLI's private routes are still unregistered.
+Same-origin requests retain the secure requester and session cookies, exact Host and Origin checks, HttpOnly, Secure, SameSite=Strict, replay protection and expiry. Unrelated wallets and unknown private jobs remain indistinguishable 404s. Signing in does not create a job or grant global authority.
+
+Sign out to revoke the server session and expire its cookie. Existing browser cookie serialization, expiry, wallet-change handling and stale-result checks remain. Sessions and challenges are in memory, so the browser must sign in again after a server restart.
 
 The legacy `POST /verify` keeps its independent GitHub bearer authentication,
 browser-Origin rejection, service and sandbox validation. Its existing
@@ -81,12 +68,7 @@ browser-Origin rejection, service and sandbox validation. Its existing
 remain unchanged; do not invent those values. The new frontend does not call
 that route or acquire verification/transaction authority through wallet login.
 
-Frontend demonstration mode remains isolated, fictional and clearly labeled.
-Real API mode never loads a fixture ledger. No payment is claimed from a
-Verified/Settled status or offline execution observation. Funding, submission,
-settlement, refunds, token minting and transaction sending remain unavailable.
-DEMO tokens are non-monetary, never USDC. Operational chain execution and public
-deployment remain separate approvals/work, not features activated by this entry point.
+The optional **Sample internships** page contains labeled fictional examples. **Verification example** presents the separate finalized Devnet receipt history. A verification pass or an offline execution observation alone does not establish a reward payment. With the default launcher, all new transaction signing, broadcasting and authenticated verifier dispatch remain disabled. DEMO tokens have no monetary value.
 
 ## Tests and limits
 
@@ -137,7 +119,7 @@ The intended student signs in to the student workspace, imports that JSON and en
 
 Duplicate preparations are deterministic and have **no persistent effect**, not proof a duplicate on-chain submission is allowed. Existing on-chain init/status/deadline gates prohibit replay and the one submission cannot be replaced. The UI clears preparations when inputs, wallet, role, authentication or data-source context change. It stores no evidence, tokens or credentials in browser storage.
 
-**Disabled in production:** signing/broadcast, persistent listing/ID allocation, verifier dispatch/job creation, attestation and settlement execution. The job-creating `POST /api/v1/workflow/dispatch` handler is implemented only for explicitly injected offline fixture composition; the production CLI does not compose its dispatcher and returns unavailable. No second lifecycle state machine is introduced. Existing `/verify` still independently requires GitHub authentication, exact confirmed account commitments and its trusted isolated runner; wallet cookies cannot authorize it and it rejects browser Origin headers. Enabling a later operational journey needs separately approved signing/broadcast integration, validated deployed Devnet program/mint/account evidence, explicit transaction authorization, an approved durable ID/metadata/consent workflow, and independent GitHub/runner configuration. Existing settlement observations remain conditional and never prove payout by themselves.
+**Disabled in production:** signing/broadcast, ID allocation, verifier dispatch/job creation, attestation and settlement execution. The job-creating `POST /api/v1/workflow/dispatch` handler is implemented only for explicitly injected offline fixture composition; the production CLI does not compose its dispatcher and returns unavailable. No second lifecycle state machine is introduced. Existing `/verify` still independently requires GitHub authentication, exact confirmed account commitments and its trusted isolated runner; wallet cookies cannot authorize it and it rejects browser Origin headers. Enabling a later operational journey needs separately approved signing/broadcast integration, validated deployed Devnet program/mint/account evidence, explicit transaction authorization, an approved durable ID/metadata/consent workflow, and independent GitHub/runner configuration. Existing settlement observations remain conditional and never prove payout by themselves.
 
 
 ## Wallet execution review — live execution remains disabled
@@ -178,7 +160,7 @@ Created/Funded/Assigned/Submitted/Verified/Settled/Refunded snapshots, commitmen
 raw escrow backing and completion/vault observations. `APP_CHAIN_READS=devnet`
 opts into the reader; otherwise it fails unavailable. Production provenance is
 `unverified_devnet_rpc`, with `persisted:false` and `rewardPayment:not_established`.
-A confirmed RPC context is not transaction correlation, independent chain proof,
+A finalized account snapshot alone cannot correlate a transaction or independently prove chain state,
 a successful GitHub verification or proof of exact student payment. Prefunded
 empty system accounts do not count as initialized submissions/completions.
 
